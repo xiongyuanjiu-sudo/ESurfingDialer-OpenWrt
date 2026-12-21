@@ -1,0 +1,29 @@
+{
+	"admin/services/esurfing-dialer": {
+		"title": "ESurfingDialer",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-esurfing-dialer" ],
+			"uci": { "esurfing-dialer": true }
+		}
+	},
+	"admin/services/esurfing-dialer/status": {
+		"title": "运行状态",
+		"order": 1,
+		"action": {
+			"type": "view",
+			"path": "esurfing-dialer/status"
+		}
+	},
+	"admin/services/esurfing-dialer/config": {
+		"title": "账号与线路",
+		"order": 2,
+		"action": {
+			"type": "view",
+			"path": "esurfing-dialer/config"
+		}
+	}
+}

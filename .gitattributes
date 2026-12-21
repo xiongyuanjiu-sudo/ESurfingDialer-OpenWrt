@@ -1,0 +1,5 @@
+*.sh text eol=lf
+openwrt/files/** text eol=lf
+openwrt/luci-app-esurfing-dialer/** text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

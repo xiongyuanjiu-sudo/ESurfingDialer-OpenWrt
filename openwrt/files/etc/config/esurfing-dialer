@@ -1,0 +1,32 @@
+# ESurfingDialer OpenWrt multi-leg configuration
+# Tip: set permissions to 0600 (`chmod 600 /etc/config/esurfing-dialer`) after filling credentials.
+# Each `config leg` section spawns an independent procd daemon instance.
+
+config leg 'wan'
+	option enabled '0'
+	option iface 'wan'
+	option fwmark ''
+	option user ''
+	option password ''
+	option sms_code ''
+	option mac ''
+	option portal_auto_login '0'
+	option portal_url 'http://172.17.18.2:9092/portal/'
+	option portal_user ''
+	option portal_password ''
+	option captive_url 'http://connect.rom.miui.com/generate_204'
+	option reauth_on_ip_change '1'
+	option persist_session '0'
+	option debug '0'
+
+# Example second leg for mwan3 multi-WAN (keep disabled unless needed):
+# config leg 'mv1'
+# 	option enabled '0'
+# 	option iface 'mv1'
+# 	option fwmark '0x200'
+# 	option user ''
+# 	option password ''
+# 	option mac ''
+# 	option portal_auto_login '0'
+# 	option reauth_on_ip_change '1'
+# 	option debug '0'

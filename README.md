@@ -1,0 +1,72 @@
+# ESurfingDialer-OpenWrt
+
+纯 Rust（`musl` 静态链接）编写的 OpenWrt / ImmortalWrt **多拨多腿**校园网自动认证守护进程，并附带纯 JS LuCI 管理界面与全架构 `.ipk` 分发包。
+
+## 上游核心依赖
+
+本仓库直接复用上游共享核心仓库：
+
+- `esurfing-core`：[ESurfingDialer-Core](https://github.com/xiongyuanjiu-sudo/ESurfingDialer-Core)（Gitee：[ESurfingDialer-Core](https://gitee.com/xiong-yuanjiu/ESurfingDialer-Core)）
+
+本地开发请保持与 `ESurfingDialer-Core` 位于同一父目录。
+
+## 核心特性
+
+- **零依赖轻量静态二进制**：自研极简 `socket2` HTTP/1.1 客户端（无 `tokio`/`hyper`/OpenSSL），支持可选 `rustls` TLS。
+- **多拨多腿原生支持**：每条 `config leg`（如 `wan`、`mv1`）对应独立 `procd` 实例、独立 PID 与状态 JSON（`/tmp/run/esurfing-dialer-<leg>.json`），重启/排障互不干扰。
+- **严格出口绑定与防代理劫持**：同时支持 `SO_BINDTODEVICE`（`--iface`）、`SO_MARK`（`--fwmark`，如 `0x400`）与源 IPv4 绑定，直连校园网不走代理，完美兼容 `mwan3` 多拨与透明代理共存。
+- **完整自动重连机制**：心跳保活、被踢下线 30s 探测、外部已联网 25s 巡检、指数退避重试、IP 变更自动重认证、`hotplug` 接口热插拔毫秒级触发（`SIGUSR1`）、时钟/休眠跳变重置连接池、NTP 未同步告警。
+- **保留排障日志**：默认输出到 `syslog`（`logread -e esurfing-dialer`），`start`/`restart` 绝不清空历史日志。
+- **纯 JS LuCI 管理界面**：适配 OpenWrt 22.03 / 23.05 / 24.10 与 ImmortalWrt 24.10（CMCC RAX3000M 等）。
+
+## 全架构分发
+
+| 架构 Target | `.ipk` 架构 | 典型设备 | TLS |
+| --- | --- | --- | --- |
+| `aarch64-unknown-linux-musl` | `aarch64_cortex-a53` | **CMCC RAX3000M / ImmortalWrt 24.10**、AX3000T、AX6000、NanoPi R4S/R6S | 支持 |
+| `x86_64-unknown-linux-musl` | `x86_64` | x86 软路由 / PVE / ESXi | 支持 |
+| `armv7-unknown-linux-musleabihf` | `arm_cortex-a7_neon-vfpv4` | IPQ40xx / IPQ60xx / ARMv7 硬路由 | 支持 |
+| `riscv64gc-unknown-linux-musl` | `riscv64_riscv64` | RISC-V 开发板 / 软路由 | 支持 |
+| `mipsel-unknown-linux-musl` | `mipsel_24kc` | MT7621 老硬路由（小端） | HTTP-only |
+| `mips-unknown-linux-musl` | `mips_24kc` | AR71xx / QCA95xx 老硬路由（大端） | HTTP-only |
+
+## 安装与使用
+
+### 方式一：安装 `.ipk` 包（推荐）
+
+```sh
+opkg install esurfing-dialer_1.0.0-1_aarch64_cortex-a53.ipk
+opkg install luci-app-esurfing-dialer_1.0.0-1_all.ipk
+```
+
+### 方式二：直接运行静态二进制
+
+```sh
+cp esurfing-dialer-aarch64-linux-musl /usr/bin/esurfing-dialer
+chmod +x /usr/bin/esurfing-dialer
+esurfing-dialer daemon --leg wan --iface eth0 --fwmark 0x400
+```
+
+### 常用 CLI 命令
+
+```sh
+esurfing-dialer status --leg wan        # 查看实时状态 JSON
+esurfing-dialer reauth --leg wan        # 发送 SIGUSR1 立即重认证
+esurfing-dialer keep   --leg wan        # 发送 SIGUSR2 立即发 KEEP
+esurfing-dialer stop   --leg wan        # 发送 SIGTERM 快速下线
+esurfing-dialer sms    --leg wan 123456 # 提交短信验证码
+esurfing-dialer list-ifaces             # 列出网卡与 IPv4/MAC/网关
+logread -e esurfing-dialer              # 查看守护进程日志
+```
+
+### 安全提示
+
+填写账号密码后请执行：
+
+```sh
+chmod 600 /etc/config/esurfing-dialer
+```
+
+## 开源协议
+
+MIT License

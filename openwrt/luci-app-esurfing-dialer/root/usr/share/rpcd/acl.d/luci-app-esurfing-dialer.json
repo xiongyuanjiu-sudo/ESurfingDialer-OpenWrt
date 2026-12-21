@@ -1,0 +1,23 @@
+{
+	"luci-app-esurfing-dialer": {
+		"description": "Grant access to ESurfingDialer status, controls, and UCI configuration",
+		"read": {
+			"file": {
+				"/tmp/run/esurfing-dialer-*.json": [ "read" ],
+				"/etc/init.d/esurfing-dialer": [ "exec" ]
+			},
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "esurfing-dialer" ]
+		},
+		"write": {
+			"file": {
+				"/usr/bin/esurfing-dialer": [ "exec" ],
+				"/etc/init.d/esurfing-dialer": [ "exec" ],
+				"/sbin/logread": [ "exec" ]
+			},
+			"uci": [ "esurfing-dialer" ]
+		}
+	}
+}

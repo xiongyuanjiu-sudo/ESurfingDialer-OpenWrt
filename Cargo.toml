@@ -1,0 +1,42 @@
+[package]
+name = "esurfing-dialer-openwrt"
+version = "1.0.0"
+edition = "2021"
+description = "ESurfingDialer OpenWrt/ImmortalWrt multi-leg daemon (CCTP + optional H3C Portal) written in pure Rust"
+license = "MIT"
+
+[[bin]]
+name = "esurfing-dialer"
+path = "src/main.rs"
+
+[features]
+default = ["tls"]
+tls = ["dep:rustls", "dep:webpki-roots"]
+
+[dependencies]
+# Upstream shared core (9 CCTP ciphers, protocol, models)
+esurfing-core = { path = "../ESurfingDialer-Core" }
+
+# Minimal pure-Rust socket HTTP/1.1 stack (zero tokio/hyper/OpenSSL bloat)
+socket2 = { version = "0.5", features = ["all"] }
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+
+# Optional TLS (HTTPS endpoints)
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

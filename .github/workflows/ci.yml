@@ -1,0 +1,152 @@
+name: Build OpenWrt Multi-Arch
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ESurfingDialer-OpenWrt
+      - uses: actions/checkout@v4
+        with:
+          repository: xiongyuanjiu-sudo/ESurfingDialer-Core
+          path: ESurfingDialer-Core
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests (TLS enabled)
+        working-directory: ESurfingDialer-OpenWrt
+        run: cargo test --verbose
+      - name: Check build (HTTP-only / no-TLS)
+        working-directory: ESurfingDialer-OpenWrt
+        run: cargo check --no-default-features
+
+  build-arch:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+            ipk_arch: aarch64_cortex-a53
+            tls: "true"
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+            ipk_arch: x86_64
+            tls: "true"
+          - target: armv7-unknown-linux-musleabihf
+            arch: armv7
+            ipk_arch: arm_cortex-a7_neon-vfpv4
+            tls: "true"
+          - target: riscv64gc-unknown-linux-musl
+            arch: riscv64
+            ipk_arch: riscv64_riscv64
+            tls: "true"
+          - target: mipsel-unknown-linux-musl
+            arch: mipsel
+            ipk_arch: mipsel_24kc
+            tls: "false"
+            nightly: "true"
+          - target: mips-unknown-linux-musl
+            arch: mips
+            ipk_arch: mips_24kc
+            tls: "false"
+            nightly: "true"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ESurfingDialer-OpenWrt
+      - uses: actions/checkout@v4
+        with:
+          repository: xiongyuanjiu-sudo/ESurfingDialer-Core
+          path: ESurfingDialer-Core
+      - name: Install Rust toolchain (stable)
+        if: matrix.nightly != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install Rust toolchain (nightly for tier-3 mips)
+        if: matrix.nightly == 'true'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked
+      - name: Build static musl binary (TLS)
+        if: matrix.tls == 'true' && matrix.nightly != 'true'
+        working-directory: ESurfingDialer-OpenWrt
+        run: cargo zigbuild --release --target ${{ matrix.target }}
+      - name: Build static musl binary (tier-3 mips, HTTP-only)
+        if: matrix.nightly == 'true'
+        working-directory: ESurfingDialer-OpenWrt
+        run: cargo +nightly zigbuild -Z build-std=std,panic_abort --release --no-default-features --target ${{ matrix.target }}
+      - name: Package binary and .ipk
+        working-directory: ESurfingDialer-OpenWrt
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME#v}"
+          case "$VERSION" in
+            [0-9]*) ;;
+            *) VERSION="1.0.0" ;;
+          esac
+          BIN="target/${{ matrix.target }}/release/esurfing-dialer"
+          if [ "${{ matrix.tls }}" = "true" ]; then
+            OUT_BIN="dist/esurfing-dialer-${{ matrix.arch }}-linux-musl"
+          else
+            OUT_BIN="dist/esurfing-dialer-${{ matrix.arch }}-linux-musl-notls"
+          fi
+          cp "$BIN" "$OUT_BIN"
+          chmod +x "$OUT_BIN"
+          bash scripts/build_ipk.sh bin "$VERSION" dist "$BIN" "${{ matrix.ipk_arch }}"
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: ESurfingDialer-OpenWrt/dist/*
+
+  package-luci-and-release:
+    needs: [test-host, build-arch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build luci-app-esurfing-dialer .ipk
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          case "$VERSION" in
+            [0-9]*) ;;
+            *) VERSION="1.0.0" ;;
+          esac
+          bash scripts/build_ipk.sh luci "$VERSION" dist
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ESurfingDialer-OpenWrt-All
+          path: dist/*
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

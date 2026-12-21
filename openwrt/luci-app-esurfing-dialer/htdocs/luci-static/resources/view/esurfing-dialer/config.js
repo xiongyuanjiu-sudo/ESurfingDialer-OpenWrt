@@ -1,0 +1,75 @@
+'use strict';
+'require view';
+'require form';
+'require tools.widgets as widgets';
+
+return view.extend({
+	render: function() {
+		var m, s, o;
+
+		m = new form.Map('esurfing-dialer', 'ESurfingDialer 账号与线路',
+			'支持多拨多腿（如 wan + mv1）独立认证与保活。保存并应用后会按腿自动重载 procd 服务。');
+
+		s = m.section(form.TypedSection, 'leg', '拨号腿列表');
+		s.addremove = true;
+		s.anonymous = false;
+		s.sortable = true;
+
+		o = s.option(form.Flag, 'enabled', '启用');
+		o.rmempty = false;
+
+		o = s.option(widgets.DeviceSelect, 'iface', '绑定接口 / 网卡');
+		o.rmempty = false;
+		o.noaliases = false;
+		o.description = '填写逻辑接口（如 wan）或物理/macvlan 设备名（如 eth0、mv1）。';
+
+		o = s.option(form.Value, 'fwmark', '绑定 fwmark（可选）');
+		o.placeholder = '例如 0x400';
+		o.description = '多拨 mwan3 / 透明代理共存场景可选设置 SO_MARK（支持十进制或 0x 十六进制）。';
+
+		o = s.option(form.Value, 'user', '天翼账号');
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'password', '天翼密码');
+		o.password = true;
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'mac', '认证 MAC（可选）');
+		o.placeholder = '留空自动读取接口 MAC';
+
+		o = s.option(form.Value, 'sms_code', '预置短信码（可选）');
+		o.placeholder = '留空按需通过 CLI 提交';
+
+		o = s.option(form.Flag, 'portal_auto_login', '启用 H3C 网页 Portal 自动登录');
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'portal_url', 'Portal 地址');
+		o.placeholder = 'http://172.17.18.2:9092/portal/';
+		o.depends('portal_auto_login', '1');
+
+		o = s.option(form.Value, 'portal_user', 'Portal 账号（留空复用天翼账号）');
+		o.depends('portal_auto_login', '1');
+
+		o = s.option(form.Value, 'portal_password', 'Portal 密码（留空复用天翼密码）');
+		o.password = true;
+		o.depends('portal_auto_login', '1');
+
+		o = s.option(form.Value, 'captive_url', '204 探测地址');
+		o.default = 'http://connect.rom.miui.com/generate_204';
+		o.placeholder = 'http://connect.rom.miui.com/generate_204';
+
+		o = s.option(form.Flag, 'reauth_on_ip_change', 'IP 变更自动重连');
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'persist_session', '跨重启保存会话（写入 Flash）');
+		o.default = '0';
+		o.rmempty = false;
+
+		o = s.option(form.Flag, 'debug', '调试日志');
+		o.default = '0';
+		o.rmempty = false;
+
+		return m.render();
+	}
+});
