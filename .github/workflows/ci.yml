@@ -80,19 +80,41 @@ jobs:
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
-      - uses: mlugg/setup-zig@v2
+      - name: Install Zig & cargo-zigbuild (tier-1/2 targets)
+        if: matrix.nightly != 'true'
+        uses: mlugg/setup-zig@v2
         with:
           version: 0.13.0
       - name: Install cargo-zigbuild
+        if: matrix.nightly != 'true'
         run: cargo install cargo-zigbuild --locked
+      - name: Install cross-rs (tier-3 mips)
+        if: matrix.nightly == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
       - name: Build static musl binary (TLS)
         if: matrix.tls == 'true' && matrix.nightly != 'true'
         working-directory: ESurfingDialer-OpenWrt
         run: cargo zigbuild --release --target ${{ matrix.target }}
       - name: Build static musl binary (tier-3 mips, HTTP-only)
         if: matrix.nightly == 'true'
-        working-directory: ESurfingDialer-OpenWrt
-        run: cargo +nightly zigbuild -Z build-std=std,panic_abort --release --no-default-features --target ${{ matrix.target }}
+        run: |
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          members = ["ESurfingDialer-OpenWrt", "ESurfingDialer-Core"]
+          resolver = "2"
+
+          [profile.release]
+          opt-level = "z"
+          lto = true
+          codegen-units = 1
+          panic = "abort"
+          strip = true
+          EOF
+          cross +nightly build -Z build-std=std,panic_abort --release --no-default-features --package esurfing-dialer-openwrt --target ${{ matrix.target }}
+          mkdir -p "ESurfingDialer-OpenWrt/target/${{ matrix.target }}/release"
+          cp "target/${{ matrix.target }}/release/esurfing-dialer" "ESurfingDialer-OpenWrt/target/${{ matrix.target }}/release/esurfing-dialer"
       - name: Package binary and .ipk
         working-directory: ESurfingDialer-OpenWrt
         run: |

@@ -181,10 +181,10 @@ fn install_signal_handlers(flags: Arc<SignalFlags>) {
     let ptr = Arc::into_raw(flags);
     unsafe {
         GLOBAL_SIGNALS = ptr;
-        libc::signal(libc::SIGTERM, handle_sig as usize);
-        libc::signal(libc::SIGINT, handle_sig as usize);
-        libc::signal(libc::SIGUSR1, handle_sig as usize);
-        libc::signal(libc::SIGUSR2, handle_sig as usize);
+        libc::signal(libc::SIGTERM, handle_sig as *const () as usize);
+        libc::signal(libc::SIGINT, handle_sig as *const () as usize);
+        libc::signal(libc::SIGUSR1, handle_sig as *const () as usize);
+        libc::signal(libc::SIGUSR2, handle_sig as *const () as usize);
     }
 }
 
