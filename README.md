@@ -42,11 +42,11 @@
 可从 [GitHub Releases](https://github.com/xiongyuanjiu-sudo/ESurfingDialer-OpenWrt/releases) 或 [Gitee Releases](https://gitee.com/xiong-yuanjiu/ESurfingDialer-OpenWrt/releases) 下载对应架构包与 `SHA256SUMS.txt`：
 
 ```sh
-opkg install esurfing-dialer_1.0.2-1_aarch64_cortex-a53.ipk
-opkg install luci-app-esurfing-dialer_1.0.2-1_all.ipk
+opkg install esurfing-dialer_1.0.3-1_aarch64_cortex-a53.ipk
+opkg install luci-app-esurfing-dialer_1.0.3-1_all.ipk
 ```
 
-> **实机验证（CMCC RAX3000M / ImmortalWrt 24.10.0，`v1.0.2`）**：`wan` + `mv1` 双腿（`mwan3` 50/50 均衡）已零断流上线；单腿实测 `VmSize=3,928 kB`、`VmRSS≈3.0–3.1 MB`（双腿合并约 6.1 MB）；一次通过 `AES-ECB`、`AES-CBC`、`SM4-CBC`、`ModXTEA-IV` 四种动态 ZSM v2 协商算法。
+> **实机验证（CMCC RAX3000M / ImmortalWrt 24.10.0，`v1.0.3`）**：`wan` + `mv1` 双腿（`mwan3` 50/50 均衡）已零断流上线；单腿实测 `VmSize=3,928 kB`、`VmRSS≈3.0–3.1 MB`（双腿合并约 6.1 MB）；一次通过 `AES-ECB`、`AES-CBC`、`SM4-CBC`、`ModXTEA-IV`、`3DES-CBC` 五种动态 ZSM v2 协商算法；`keep_interval` 支持 `15–480s` `SIGHUP` 热生效。
 
 ### 方式二：直接运行静态二进制
 
