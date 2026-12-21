@@ -1,6 +1,8 @@
 # ESurfingDialer-OpenWrt
 
-纯 Rust（`musl` 静态链接）编写的 OpenWrt / ImmortalWrt **多拨多腿**校园网自动认证守护进程，并附带纯 JS LuCI 管理界面与全架构 `.ipk` 分发包。
+纯 Rust（`musl` 静态链接）编写的 OpenWrt / ImmortalWrt **多拨多腿「天翼校园网」（中国电信 ESurfing，CCTP 认证）**自动认证守护进程，并附带纯 JS LuCI 管理界面与全架构 `.ipk` 分发包。
+
+> **适用范围**：适用于使用天翼校园网（天翼客户端 CCTP 认证）的高校；可选的 H3C 网页 Portal 自动登录目前仅针对五邑大学适配。本项目为独立第三方开源实现，与中国电信及任何高校均无隶属或官方合作关系；仅用于技术学习与个人合法校园网接入，请遵守所在学校网络管理规定。
 
 ## 上游核心依赖
 
