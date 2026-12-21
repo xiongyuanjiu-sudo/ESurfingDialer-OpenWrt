@@ -8,7 +8,7 @@ return view.extend({
 		var m, s, o;
 
 		m = new form.Map('esurfing-dialer', 'ESurfingDialer 账号与线路',
-			'支持多拨多腿（如 wan + mv1）独立认证与保活。保存并应用后会按腿自动重载 procd 服务。');
+			'支持天翼校园网多拨多腿（如 wan + mv1）独立认证与保活。保存并应用后仅身份/网卡变更的腿会重启，保活间隔等运行参数热更新。');
 
 		s = m.section(form.TypedSection, 'leg', '拨号腿列表');
 		s.addremove = true;
@@ -61,6 +61,13 @@ return view.extend({
 		o = s.option(form.Flag, 'reauth_on_ip_change', 'IP 变更自动重连');
 		o.default = '1';
 		o.rmempty = false;
+
+		o = s.option(form.Value, 'keep_interval', 'KEEP 保活间隔（秒）');
+		o.datatype = 'or(eq(0),range(15,480))';
+		o.default = '0';
+		o.placeholder = '0 = 跟随服务端';
+		o.description = '15–480 秒自定义；0 表示跟随服务端下发的 keep-retry。修改后热生效，无需重新认证。' +
+			'注意：设置值大于服务端要求的间隔时，服务端可能判定超时并踢下线。';
 
 		o = s.option(form.Flag, 'kick_probe', '启用 204 踢下线探测');
 		o.default = '0';

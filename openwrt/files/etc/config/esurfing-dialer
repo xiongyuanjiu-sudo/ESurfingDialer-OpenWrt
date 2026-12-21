@@ -17,6 +17,8 @@ config leg 'wan'
 	option captive_url 'http://connect.rom.miui.com/generate_204'
 	option reauth_on_ip_change '1'
 	option kick_probe '0'
+	# KEEP heartbeat interval in seconds (15-480). 0 = follow the server-provided keep-retry. Applied live (no re-auth).
+	option keep_interval '0'
 	option persist_session '0'
 	option debug '0'
 

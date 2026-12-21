@@ -57,6 +57,9 @@ fn main() {
         }
         "reauth" => send_signal_cmd(&args[1..], "USR1"),
         "keep" => send_signal_cmd(&args[1..], "USR2"),
+        "reload" => send_signal_cmd(&args[1..], "HUP"),
+        "set" => set_option_cmd(&args[1..]),
+        "list-legs" => list_legs_cmd(),
         "stop" | "term" => send_signal_cmd(&args[1..], "TERM"),
         "sms" => {
             let leg = flag_value(&args[1..], "--leg").unwrap_or_else(|| "wan".into());
@@ -140,7 +143,132 @@ fn run_daemon(args: &[String]) {
     install_signal_handlers(signals.clone());
 
     let mut runner = DaemonRunner::new(cfg, logger, signals);
+    runner.set_reloadable(cfg_path.is_none());
     runner.run();
+}
+
+/// `esurfing-dialer set --leg <name> <key> <value>` — safely edit one UCI option, commit, and apply it.
+/// Runtime-hot keys (`keep_interval`, `kick_probe`) are applied via SIGHUP without re-authentication;
+/// other keys trigger a procd reload (only affected legs restart).
+fn set_option_cmd(args: &[String]) {
+    const ALLOWED: &[&str] = &["keep_interval", "kick_probe", "enabled", "debug", "reauth_on_ip_change"];
+    let leg = sanitize_leg(&flag_value(args, "--leg").unwrap_or_else(|| "wan".into()));
+    let positional: Vec<&String> = {
+        let mut skip = false;
+        let mut v = Vec::new();
+        for a in args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if a == "--leg" {
+                skip = true;
+                continue;
+            }
+            if a.starts_with("--leg=") {
+                continue;
+            }
+            v.push(a);
+        }
+        v
+    };
+    if positional.len() != 2 {
+        eprintln!("usage: esurfing-dialer set --leg <name> <keep_interval|kick_probe|enabled|debug|reauth_on_ip_change> <value>");
+        std::process::exit(2);
+    }
+    let key = positional[0].as_str();
+    let mut value = positional[1].trim().to_string();
+    if !ALLOWED.contains(&key) {
+        eprintln!("unsupported key '{key}', allowed: {}", ALLOWED.join(", "));
+        std::process::exit(2);
+    }
+    if key == "keep_interval" {
+        if value.eq_ignore_ascii_case("auto") {
+            value = "0".into();
+        }
+        match value.parse::<u32>() {
+            Ok(0) => {}
+            Ok(v) if (uci::KEEP_INTERVAL_MIN..=uci::KEEP_INTERVAL_MAX).contains(&v) => {}
+            _ => {
+                eprintln!(
+                    "keep_interval must be 0/auto (follow server) or {}..={} seconds",
+                    uci::KEEP_INTERVAL_MIN,
+                    uci::KEEP_INTERVAL_MAX
+                );
+                std::process::exit(2);
+            }
+        }
+    } else if !matches!(value.as_str(), "0" | "1") {
+        eprintln!("{key} must be 0 or 1");
+        std::process::exit(2);
+    }
+    let exists = std::process::Command::new("uci")
+        .args(["-q", "get", &format!("esurfing-dialer.{leg}")])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !exists {
+        eprintln!("leg '{leg}' not found in /etc/config/esurfing-dialer");
+        std::process::exit(1);
+    }
+    let run = |a: &[&str]| -> bool {
+        std::process::Command::new(a[0])
+            .args(&a[1..])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    let target = format!("esurfing-dialer.{leg}.{key}={value}");
+    if !run(&["uci", "set", &target]) || !run(&["uci", "commit", "esurfing-dialer"]) {
+        eprintln!("uci set/commit failed");
+        std::process::exit(1);
+    }
+    if matches!(key, "keep_interval" | "kick_probe") {
+        send_signal_cmd(&["--leg".to_string(), leg.clone()], "HUP");
+    } else if !run(&["/etc/init.d/esurfing-dialer", "reload"]) {
+        eprintln!("saved, but /etc/init.d/esurfing-dialer reload failed");
+        std::process::exit(1);
+    }
+    println!("ok: {leg}.{key}={value}");
+}
+
+/// `esurfing-dialer list-legs` — print configured legs and key options as JSON (no secrets).
+fn list_legs_cmd() {
+    let out = std::process::Command::new("uci")
+        .args(["-q", "show", "esurfing-dialer"])
+        .output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let mut legs: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("esurfing-dialer.") {
+            if let Some((name, kind)) = rest.split_once('=') {
+                if kind.trim() == "leg" && !name.contains('.') {
+                    legs.push(name.to_string());
+                }
+            }
+        }
+    }
+    let arr: Vec<serde_json::Value> = legs
+        .iter()
+        .map(|l| {
+            let get = |k: &str| {
+                std::process::Command::new("uci")
+                    .args(["-q", "get", &format!("esurfing-dialer.{l}.{k}")])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default()
+            };
+            serde_json::json!({
+                "leg": l,
+                "enabled": get("enabled"),
+                "iface": get("iface"),
+                "fwmark": get("fwmark"),
+                "keep_interval": get("keep_interval"),
+                "kick_probe": get("kick_probe"),
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&arr).unwrap());
 }
 
 fn send_signal_cmd(args: &[String], sig: &str) {
@@ -159,6 +287,7 @@ fn send_signal_cmd(args: &[String], sig: &str) {
         let signum = match sig {
             "USR1" => libc::SIGUSR1,
             "USR2" => libc::SIGUSR2,
+            "HUP" => libc::SIGHUP,
             _ => libc::SIGTERM,
         };
         let rc = unsafe { libc::kill(pid, signum) };
@@ -185,6 +314,7 @@ fn install_signal_handlers(flags: Arc<SignalFlags>) {
         libc::signal(libc::SIGINT, handle_sig as *const () as usize);
         libc::signal(libc::SIGUSR1, handle_sig as *const () as usize);
         libc::signal(libc::SIGUSR2, handle_sig as *const () as usize);
+        libc::signal(libc::SIGHUP, handle_sig as *const () as usize);
     }
 }
 
@@ -199,6 +329,7 @@ extern "C" fn handle_sig(sig: libc::c_int) {
             libc::SIGTERM | libc::SIGINT => flags.stop.store(true, Ordering::SeqCst),
             libc::SIGUSR1 => flags.reauth.store(true, Ordering::SeqCst),
             libc::SIGUSR2 => flags.keep.store(true, Ordering::SeqCst),
+            libc::SIGHUP => flags.reload.store(true, Ordering::SeqCst),
             _ => {}
         }
     }
@@ -245,6 +376,10 @@ USAGE:
   esurfing-dialer status --leg <name>
   esurfing-dialer reauth --leg <name>       # send SIGUSR1
   esurfing-dialer keep   --leg <name>       # send SIGUSR2
+  esurfing-dialer reload --leg <name>       # send SIGHUP (hot-reload keep_interval/kick_probe from UCI)
+  esurfing-dialer set    --leg <name> keep_interval <15..480|auto>   # custom KEEP interval, applied live
+  esurfing-dialer set    --leg <name> <kick_probe|enabled|debug|reauth_on_ip_change> <0|1>
+  esurfing-dialer list-legs                 # configured legs as JSON (no secrets)
   esurfing-dialer stop   --leg <name>       # send SIGTERM (fast logout)
   esurfing-dialer sms    --leg <name> <code>
   esurfing-dialer list-ifaces

@@ -33,6 +33,7 @@ pub struct SignalFlags {
     pub stop: AtomicBool,
     pub reauth: AtomicBool,
     pub keep: AtomicBool,
+    pub reload: AtomicBool,
 }
 
 impl Default for SignalFlags {
@@ -41,6 +42,7 @@ impl Default for SignalFlags {
             stop: AtomicBool::new(false),
             reauth: AtomicBool::new(false),
             keep: AtomicBool::new(false),
+            reload: AtomicBool::new(false),
         }
     }
 }
@@ -62,7 +64,8 @@ pub struct DaemonStatus {
     pub ac_ip: String,
     pub keep_host: String,
     pub keep_interval_sec: u32,
-    pub next_keep_remaining_sec: u32,
+    pub server_keep_sec: u32,
+    pub keep_custom: bool,    pub next_keep_remaining_sec: u32,
     pub keep_success_count: u32,
     pub last_keep_at_ms: i64,
     pub last_keep_latency_ms: u64,
@@ -101,6 +104,8 @@ struct PersistedSession {
 
 pub struct DaemonRunner {
     cfg: LegConfig,
+    /// True when the leg config came from UCI, so SIGHUP can hot-reload runtime options.
+    reloadable: bool,
     logger: Logger,
     signals: Arc<SignalFlags>,
     state: Arc<RwLock<DialerState>>,
@@ -151,6 +156,7 @@ impl DaemonRunner {
             keep_url: String::new(),
             term_url: String::new(),
             keep_retry_sec: 0,
+            reloadable: false,
             last_keep_at_ms: 0,
             last_keep_latency_ms: 0,
             connected_since_ms: 0,
@@ -193,6 +199,53 @@ impl DaemonRunner {
         runner
     }
 
+    pub fn set_reloadable(&mut self, v: bool) {
+        self.reloadable = v;
+    }
+
+    /// Effective KEEP interval: custom value (15..=480) when configured, otherwise the server's `keep-retry`.
+    fn effective_keep_sec(&self) -> u32 {
+        self.cfg.keep_interval_override().unwrap_or(self.keep_retry_sec)
+    }
+
+    fn warn_if_keep_exceeds_server(&self) {
+        if let Some(custom) = self.cfg.keep_interval_override() {
+            if self.keep_retry_sec > 0 && custom > self.keep_retry_sec {
+                self.logger.warn(format!(
+                    "自定义保活间隔 {custom}s 大于服务端要求 {}s，服务端可能判定超时并踢下线；如出现重登请改小或设为 0（跟随服务端）",
+                    self.keep_retry_sec
+                ));
+            }
+        }
+    }
+
+    fn handle_reload(&mut self) {
+        if !self.reloadable {
+            self.logger.info("收到 SIGHUP，但当前使用 JSON 配置，忽略热更新");
+            return;
+        }
+        match LegConfig::load_uci(&self.cfg.leg) {
+            Ok(new_cfg) => {
+                let old = self.cfg.keep_interval;
+                self.cfg.keep_interval = new_cfg.keep_interval;
+                self.cfg.kick_probe = new_cfg.kick_probe;
+                self.logger.info(format!(
+                    "收到 SIGHUP，已热更新: keep_interval {old} -> {} (生效 {}s{})，kick_probe={}",
+                    self.cfg.keep_interval,
+                    self.effective_keep_sec(),
+                    if self.cfg.keep_interval_override().is_none() { "，跟随服务端" } else { "" },
+                    self.cfg.kick_probe
+                ));
+                self.warn_if_keep_exceeds_server();
+                let online = self.state.read().unwrap().logged && self.session.is_initialized;
+                if online {
+                    self.sync_status_online();
+                }
+            }
+            Err(e) => self.logger.warn(format!("SIGHUP 热更新失败: {e}")),
+        }
+    }
+
     pub fn run(&mut self) {
         self.write_pid();
         self.logger.info(format!(
@@ -220,6 +273,9 @@ impl DaemonRunner {
             }
             if self.signals.keep.swap(false, Ordering::SeqCst) {
                 self.send_keep_manual();
+            }
+            if self.signals.reload.swap(false, Ordering::SeqCst) {
+                self.handle_reload();
             }
 
             let now_wall_ms = Utc::now().timestamp_millis();
@@ -251,6 +307,7 @@ impl DaemonRunner {
                 if self.signals.stop.load(Ordering::SeqCst)
                     || self.signals.reauth.load(Ordering::SeqCst)
                     || self.signals.keep.load(Ordering::SeqCst)
+                    || self.signals.reload.load(Ordering::SeqCst)
                 {
                     break;
                 }
@@ -379,7 +436,7 @@ impl DaemonRunner {
             };
             let now_ms = Utc::now().timestamp_millis();
             if self.cfg.kick_probe
-                && self.keep_retry_sec > 45
+                && self.effective_keep_sec() > 45
                 && (now_ms - self.last_kick_probe_at_ms) >= 30_000
             {
                 self.last_kick_probe_at_ms = now_ms;
@@ -656,9 +713,12 @@ impl DaemonRunner {
         self.save_session_file();
 
         self.logger.info(format!(
-            "认证成功！keep-retry={}s，已开始周期保活",
-            self.keep_retry_sec
+            "认证成功！keep-retry={}s，实际保活间隔={}s{}，已开始周期保活",
+            self.keep_retry_sec,
+            self.effective_keep_sec(),
+            if self.cfg.keep_interval_override().is_some() { "（自定义）" } else { "（跟随服务端）" }
         ));
+        self.warn_if_keep_exceeds_server();
         self.sync_status_online();
     }
 
@@ -832,7 +892,7 @@ impl DaemonRunner {
         }
         let now_ms = Utc::now().timestamp_millis();
         let elapsed_ms = (now_ms - self.last_keep_at_ms).max(0);
-        let interval_ms = (self.keep_retry_sec as i64) * 1000;
+        let interval_ms = (self.effective_keep_sec() as i64) * 1000;
         let remaining_ms = (interval_ms - elapsed_ms).max(0);
         if remaining_ms > 0 {
             let rem_sec = ((remaining_ms + 999) / 1000) as u32;
@@ -853,7 +913,8 @@ impl DaemonRunner {
                 self.save_session_file();
                 self.logger.info(format!(
                     "KEEP 成功 (#{}, {trigger}, {latency}ms)，下次间隔={}s",
-                    self.keep_success_count, self.keep_retry_sec
+                    self.keep_success_count,
+                    self.effective_keep_sec()
                 ));
                 self.sync_status_online();
                 Duration::from_secs(1)
@@ -1069,13 +1130,15 @@ impl DaemonRunner {
             .unwrap_or_default();
         self.status.logged = true;
         self.status.phase = "Online".into();
-        self.status.message = format!("已认证 · 按 {}s 周期保活", self.keep_retry_sec);
+        self.status.message = format!("已认证 · 按 {}s 周期保活", self.effective_keep_sec());
         self.status.algo = self.session.algorithm_name().to_string();
         self.status.dynamic_zsm = self.session.is_dynamic;
         self.status.user_ip = g.user_ip.clone();
         self.status.ac_ip = g.ac_ip.clone();
         self.status.keep_host = keep_host;
-        self.status.keep_interval_sec = self.keep_retry_sec;
+        self.status.keep_interval_sec = self.effective_keep_sec();
+        self.status.server_keep_sec = self.keep_retry_sec;
+        self.status.keep_custom = self.cfg.keep_interval_override().is_some();
         self.status.keep_success_count = self.keep_success_count;
         self.status.last_keep_at_ms = self.last_keep_at_ms;
         self.status.last_keep_latency_ms = self.last_keep_latency_ms;

@@ -30,6 +30,8 @@ pub struct LegConfig {
     /// When false (default), KEEP heartbeat is the authoritative liveness signal
     /// (prevents transient captive-portal 204 redirects from causing reauth storms).
     pub kick_probe: bool,
+    /// Custom KEEP heartbeat interval in seconds (15..=480). `0` = follow the server-provided `keep-retry`.
+    pub keep_interval: u32,
     #[serde(default)]
     pub log_level: Option<String>,
     pub debug: bool,
@@ -56,6 +58,7 @@ impl Default for LegConfig {
             captive_url: constants::DEFAULT_CAPTIVE_URL.to_string(),
             reauth_on_ip_change: true,
             kick_probe: false,
+            keep_interval: 0,
             log_level: None,
             debug: false,
             persist_session: false,
@@ -63,7 +66,27 @@ impl Default for LegConfig {
     }
 }
 
+pub const KEEP_INTERVAL_MIN: u32 = 15;
+pub const KEEP_INTERVAL_MAX: u32 = 480;
+
+/// Normalizes a user-provided keep interval: `0` stays `0` (follow server), otherwise clamp to 15..=480.
+pub fn normalize_keep_interval(v: u32) -> u32 {
+    if v == 0 {
+        0
+    } else {
+        v.clamp(KEEP_INTERVAL_MIN, KEEP_INTERVAL_MAX)
+    }
+}
+
 impl LegConfig {
+    /// `Some(seconds)` when a custom interval is configured, `None` to follow the server.
+    pub fn keep_interval_override(&self) -> Option<u32> {
+        match normalize_keep_interval(self.keep_interval) {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
     pub fn has_credentials(&self) -> bool {
         !self.user.trim().is_empty() && !self.password.is_empty()
     }
@@ -185,6 +208,9 @@ impl LegConfig {
         }
         if let Some(v) = uci_get(leg, "kick_probe") {
             cfg.kick_probe = parse_bool(&v);
+        }
+        if let Some(v) = uci_get(leg, "keep_interval") {
+            cfg.keep_interval = v.trim().parse::<u32>().map(normalize_keep_interval).unwrap_or(0);
         }
         if let Some(v) = uci_get(leg, "debug") {
             cfg.debug = parse_bool(&v);
@@ -314,6 +340,21 @@ mod tests {
         assert!(cfg.portal_auto_login);
         assert!(!cfg.kick_probe, "kick_probe must default to false");
         assert!(cfg.debug);
+    }
+
+    #[test]
+    fn keep_interval_is_clamped_or_follows_server() {
+        assert_eq!(normalize_keep_interval(0), 0);
+        assert_eq!(normalize_keep_interval(1), 15);
+        assert_eq!(normalize_keep_interval(15), 15);
+        assert_eq!(normalize_keep_interval(300), 300);
+        assert_eq!(normalize_keep_interval(9999), 480);
+        let mut c = LegConfig::default();
+        assert_eq!(c.keep_interval_override(), None);
+        c.keep_interval = 120;
+        assert_eq!(c.keep_interval_override(), Some(120));
+        let j: LegConfig = serde_json::from_str(r#"{"keep_interval": 600}"#).unwrap();
+        assert_eq!(j.keep_interval_override(), Some(480));
     }
 
     #[test]

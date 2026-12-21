@@ -18,6 +18,8 @@
 - **多拨多腿原生支持**：每条 `config leg`（如 `wan`、`mv1`）对应独立 `procd` 实例、独立 PID 与状态 JSON（`/tmp/run/esurfing-dialer-<leg>.json`），重启/排障互不干扰。
 - **严格出口绑定与防代理劫持**：同时支持 `SO_BINDTODEVICE`（`--iface`）、`SO_MARK`（`--fwmark`，如 `0x400`）与源 IPv4 绑定，直连校园网不走代理，完美兼容 `mwan3` 多拨与透明代理共存。
 - **完整自动重连机制**：默认以 `KEEP` 心跳作为权威存活信号（`kick_probe=0`，避免部分校园网 204 瞬时跳转引发重登风暴；可按需开启 `kick_probe=1`），支持外部已联网 25s 巡检、指数退避重试、IP 变更自动重认证、`hotplug` 接口热插拔毫秒级触发（`SIGUSR1`）、时钟/休眠跳变重置连接池、NTP 未同步告警、SMS 文件/CLI 提交。
+- **自定义保活间隔（15–480 秒）**：UCI `keep_interval`（`0` = 跟随服务端 `keep-retry`），在 LuCI「运行状态」页用滑块/数字框即时设置，或 `esurfing-dialer set --leg <腿> keep_interval <秒|auto>`；通过 `SIGHUP` **热生效，不触发重新认证**。注意设置值大于服务端要求时，服务端可能判定超时踢下线（守护进程会打印警告）。
+- **精细化控制面板**：LuCI「运行状态」按腿提供重新认证 / 立即 KEEP / 下线重连 / 启用停用 / 短信验证码提交 / 保活间隔调节，以及全部重认证、重载配置、重启服务、复制诊断信息（不含密码）和日志筛选；`reload` 只重启身份/网卡/fwmark 变更的腿，其余腿保持在线热更新。
 - **兼容旧 Go JSON 配置**：`daemon -c /etc/esurfingdialer-mv1.json` 直接兼容 `bind_interface`、`portal_mac`、`bind_fwmark`（字符串 `"0x200"` 或数字）与 `log_level`。
 - **保留排障日志**：默认输出到 `syslog`（`logread -e esurfing-dialer`），`start`/`restart` 绝不清空历史日志。
 - **纯 JS LuCI 管理界面**：适配 OpenWrt 22.03 / 23.05 / 24.10 与 ImmortalWrt 24.10（CMCC RAX3000M 等）。
@@ -60,6 +62,11 @@ esurfing-dialer daemon --leg wan --iface eth0 --fwmark 0x400
 esurfing-dialer status --leg wan        # 查看实时状态 JSON
 esurfing-dialer reauth --leg wan        # 发送 SIGUSR1 立即重认证
 esurfing-dialer keep   --leg wan        # 发送 SIGUSR2 立即发 KEEP
+esurfing-dialer reload --leg wan        # 发送 SIGHUP，热更新 keep_interval / kick_probe（不重新认证）
+esurfing-dialer set --leg wan keep_interval 120   # 自定义保活间隔 15–480 秒，热生效
+esurfing-dialer set --leg wan keep_interval auto  # 跟随服务端下发的 keep-retry
+esurfing-dialer set --leg wan enabled 0           # 停用/启用某条腿（kick_probe/debug/reauth_on_ip_change 同理）
+esurfing-dialer list-legs               # 以 JSON 列出已配置的腿（不含密码）
 esurfing-dialer stop   --leg wan        # 发送 SIGTERM 快速下线
 esurfing-dialer sms    --leg wan 123456 # 提交短信验证码
 esurfing-dialer list-ifaces             # 列出网卡与 IPv4/MAC/网关
