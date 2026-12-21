@@ -16,6 +16,7 @@ config leg 'wan'
 	option portal_password ''
 	option captive_url 'http://connect.rom.miui.com/generate_204'
 	option reauth_on_ip_change '1'
+	option kick_probe '0'
 	option persist_session '0'
 	option debug '0'
 

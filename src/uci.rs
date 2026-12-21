@@ -8,11 +8,16 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct LegConfig {
     pub leg: String,
+    #[serde(alias = "bind_interface")]
     pub iface: String,
+    #[serde(default, deserialize_with = "deserialize_opt_fwmark")]
     pub bind_fwmark: Option<u32>,
+    #[serde(default)]
+    pub bind_source_ip: String,
     pub user: String,
     pub password: String,
     pub sms_code: String,
+    #[serde(alias = "portal_mac")]
     pub mac: String,
     pub portal_auto_login: bool,
     pub portal_url: String,
@@ -22,6 +27,11 @@ pub struct LegConfig {
     pub legacy_user_agent: String,
     pub captive_url: String,
     pub reauth_on_ip_change: bool,
+    /// When false (default), KEEP heartbeat is the authoritative liveness signal
+    /// (prevents transient captive-portal 204 redirects from causing reauth storms).
+    pub kick_probe: bool,
+    #[serde(default)]
+    pub log_level: Option<String>,
     pub debug: bool,
     pub persist_session: bool,
 }
@@ -32,6 +42,7 @@ impl Default for LegConfig {
             leg: "wan".to_string(),
             iface: "wan".to_string(),
             bind_fwmark: None,
+            bind_source_ip: String::new(),
             user: String::new(),
             password: String::new(),
             sms_code: String::new(),
@@ -44,6 +55,8 @@ impl Default for LegConfig {
             legacy_user_agent: constants::DEFAULT_LEGACY_USER_AGENT.to_string(),
             captive_url: constants::DEFAULT_CAPTIVE_URL.to_string(),
             reauth_on_ip_change: true,
+            kick_probe: false,
+            log_level: None,
             debug: false,
             persist_session: false,
         }
@@ -106,6 +119,13 @@ impl LegConfig {
         if cfg.captive_url.trim().is_empty() {
             cfg.captive_url = constants::DEFAULT_CAPTIVE_URL.to_string();
         }
+        if !cfg.debug {
+            if let Some(ref lvl) = cfg.log_level {
+                if lvl.trim().eq_ignore_ascii_case("debug") {
+                    cfg.debug = true;
+                }
+            }
+        }
         Ok(cfg)
     }
 
@@ -163,6 +183,9 @@ impl LegConfig {
         if let Some(v) = uci_get(leg, "reauth_on_ip_change") {
             cfg.reauth_on_ip_change = parse_bool(&v);
         }
+        if let Some(v) = uci_get(leg, "kick_probe") {
+            cfg.kick_probe = parse_bool(&v);
+        }
         if let Some(v) = uci_get(leg, "debug") {
             cfg.debug = parse_bool(&v);
         }
@@ -194,6 +217,32 @@ pub fn parse_fwmark(raw: &str) -> Option<u32> {
         u32::from_str_radix(hex, 16).ok()
     } else {
         s.parse::<u32>().ok()
+    }
+}
+
+fn deserialize_opt_fwmark<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FwMarkValue {
+        Int(u32),
+        Str(String),
+        Null,
+    }
+    match Option::<FwMarkValue>::deserialize(deserializer)? {
+        None | Some(FwMarkValue::Null) => Ok(None),
+        Some(FwMarkValue::Int(n)) => Ok(Some(n)),
+        Some(FwMarkValue::Str(s)) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                parse_fwmark(&s)
+                    .map(Some)
+                    .ok_or_else(|| serde::de::Error::custom(format!("invalid fwmark '{s}'")))
+            }
+        }
     }
 }
 
@@ -232,5 +281,48 @@ mod tests {
         assert_eq!(sanitize_leg("mv1"), "mv1");
         assert_eq!(sanitize_leg("../bad"), "bad");
         assert_eq!(sanitize_leg(""), "wan");
+    }
+
+    #[test]
+    fn parses_legacy_go_json_config() {
+        let json = r#"{
+            "user": "3120000000",
+            "password": "secret",
+            "sms_code": "",
+            "log_level": "debug",
+            "bind_interface": "mv1",
+            "bind_source_ip": "",
+            "bind_fwmark": "0x200",
+            "legacy_user_agent": "CCTP/android64_vpn/2089",
+            "portal_auto_login": true,
+            "portal_mac": "b8:60:61:53:7c:2b",
+            "portal_url": "http://172.17.18.2:9092/portal/",
+            "portal_user": "3120000000",
+            "portal_password": "secret"
+        }"#;
+        let mut cfg: LegConfig = serde_json::from_str(json).expect("parse legacy Go json");
+        if !cfg.debug {
+            if let Some(ref lvl) = cfg.log_level {
+                if lvl.trim().eq_ignore_ascii_case("debug") {
+                    cfg.debug = true;
+                }
+            }
+        }
+        assert_eq!(cfg.iface, "mv1");
+        assert_eq!(cfg.bind_fwmark, Some(0x200));
+        assert_eq!(cfg.mac, "b8:60:61:53:7c:2b");
+        assert!(cfg.portal_auto_login);
+        assert!(!cfg.kick_probe, "kick_probe must default to false");
+        assert!(cfg.debug);
+    }
+
+    #[test]
+    fn parses_numeric_and_empty_fwmark_in_json() {
+        let c1: LegConfig = serde_json::from_str(r#"{"bind_fwmark": 256}"#).unwrap();
+        assert_eq!(c1.bind_fwmark, Some(256));
+        let c2: LegConfig = serde_json::from_str(r#"{"bind_fwmark": ""}"#).unwrap();
+        assert_eq!(c2.bind_fwmark, None);
+        let c3: LegConfig = serde_json::from_str(r#"{"bind_fwmark": null}"#).unwrap();
+        assert_eq!(c3.bind_fwmark, None);
     }
 }

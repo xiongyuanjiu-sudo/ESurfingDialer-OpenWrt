@@ -191,11 +191,12 @@ impl DaemonRunner {
     pub fn run(&mut self) {
         self.write_pid();
         self.logger.info(format!(
-            "守护进程启动: leg={} iface={} fwmark={:?} portal={}",
+            "守护进程启动: leg={} iface={} fwmark={:?} portal={} kick_probe={}",
             self.cfg.leg,
             self.cfg.iface,
             self.cfg.bind_fwmark.map(|m| format!("0x{m:x}")),
-            self.cfg.portal_auto_login
+            self.cfg.portal_auto_login,
+            self.cfg.kick_probe
         ));
 
         loop {
@@ -372,7 +373,10 @@ impl DaemonRunner {
                 }
             };
             let now_ms = Utc::now().timestamp_millis();
-            if self.keep_retry_sec > 45 && (now_ms - self.last_kick_probe_at_ms) >= 30_000 {
+            if self.cfg.kick_probe
+                && self.keep_retry_sec > 45
+                && (now_ms - self.last_kick_probe_at_ms) >= 30_000
+            {
                 self.last_kick_probe_at_ms = now_ms;
                 if self.check_kicked_offline(&client) {
                     return Duration::from_millis(200);
@@ -986,10 +990,15 @@ impl DaemonRunner {
             }
         }
         self.release_http_client();
+        let ipv4_opt = if !self.cfg.bind_source_ip.trim().is_empty() {
+            Some(self.cfg.bind_source_ip.trim())
+        } else {
+            ipv4
+        };
         let c = DialerHttpClient::new(
             self.state.clone(),
             self.logger.clone(),
-            ipv4.map(str::to_string),
+            ipv4_opt.map(str::to_string),
             Some(iface.to_string()),
             self.cfg.bind_fwmark,
         )?;

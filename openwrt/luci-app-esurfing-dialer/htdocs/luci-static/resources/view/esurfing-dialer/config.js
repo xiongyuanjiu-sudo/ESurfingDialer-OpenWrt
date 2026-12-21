@@ -62,6 +62,11 @@ return view.extend({
 		o.default = '1';
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'kick_probe', '启用 204 踢下线探测');
+		o.default = '0';
+		o.rmempty = false;
+		o.description = '默认关闭（以 KEEP 心跳作为权威存活信号），避免部分校园网 204 瞬时跳转引发重登风暴。';
+
 		o = s.option(form.Flag, 'persist_session', '跨重启保存会话（写入 Flash）');
 		o.default = '0';
 		o.rmempty = false;
