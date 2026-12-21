@@ -175,7 +175,12 @@ impl DaemonRunner {
         if !runner.try_restore_session() {
             {
                 let mut g = runner.state.write().unwrap();
+                let prev_mac = g.mac.clone();
                 g.init_random_identity(&runner.cfg.user_agent);
+                // Preserve MAC already synced from poll_interface(true) so startup doesn't re-log the same change.
+                if !prev_mac.is_empty() {
+                    g.mac = prev_mac;
+                }
             }
             let det = runner.last_iface_snap.mac.clone();
             let cfg_mac = runner.cfg.mac.clone();
