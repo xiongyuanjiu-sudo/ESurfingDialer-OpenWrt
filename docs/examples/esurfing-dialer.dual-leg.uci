@@ -1,0 +1,42 @@
+# ESurfingDialer 双腿配置示例（全部为占位符，切勿直接照抄上机）
+# ⚠️ portal_auto_login（H3C 网页 Portal 自动登录）仅适配五邑大学；
+#    其他学校请保持 '0'，或自行抓包适配 src/portal.rs 后再开启。
+# 用法：合并进 /etc/config/esurfing-dialer，替换占位符后 chmod 600，
+#      /etc/init.d/esurfing-dialer enable && /etc/init.d/esurfing-dialer restart
+# 详情见 ../MULTI_LEG_SETUP_ZH.md
+
+config leg 'wan'
+	option enabled '1'
+	option iface 'eth1'
+	option fwmark '0x100'
+	option user 'YOUR_ACCOUNT'
+	option password 'YOUR_PASSWORD'
+	option mac 'AA:BB:CC:DD:EE:01'
+	option portal_auto_login '0'
+	option portal_url 'http://172.17.18.2:9092/portal/'
+	option portal_user 'YOUR_PORTAL_USER'
+	option portal_password 'YOUR_PORTAL_PASSWORD'
+	option captive_url 'http://connect.rom.miui.com/generate_204'
+	option reauth_on_ip_change '1'
+	option kick_probe '0'
+	option keep_interval '0'
+	option auto_renew_lease '1'
+	option debug '0'
+
+config leg 'mv1'
+	option enabled '1'
+	option iface 'mv1'
+	option fwmark '0x200'
+	option user 'YOUR_ACCOUNT'
+	option password 'YOUR_PASSWORD'
+	option mac 'AA:BB:CC:DD:EE:02'
+	option portal_auto_login '0'
+	option portal_url 'http://172.17.18.2:9092/portal/'
+	option portal_user 'YOUR_PORTAL_USER'
+	option portal_password 'YOUR_PORTAL_PASSWORD'
+	option captive_url 'http://connect.rom.miui.com/generate_204'
+	option reauth_on_ip_change '1'
+	option kick_probe '0'
+	option keep_interval '0'
+	option auto_renew_lease '1'
+	option debug '0'

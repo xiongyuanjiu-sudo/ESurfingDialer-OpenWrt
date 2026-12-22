@@ -42,6 +42,7 @@ return view.extend({
 
 		o = s.option(form.Flag, 'portal_auto_login', '启用 H3C 网页 Portal 自动登录');
 		o.rmempty = false;
+		o.description = '⚠️ 仅适配五邑大学；其他学校请保持关闭，或自行抓包适配 src/portal.rs。';
 
 		o = s.option(form.Value, 'portal_url', 'Portal 地址');
 		o.placeholder = 'http://172.17.18.2:9092/portal/';

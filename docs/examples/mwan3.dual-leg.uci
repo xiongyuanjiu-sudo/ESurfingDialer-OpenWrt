@@ -1,0 +1,54 @@
+# mwan3 双腿 50/50 分流示例（占位符）
+# 用法：合并进 /etc/config/mwan3 后 mwan3 restart
+# 第 1 条腿（wan）标记 0x100/表 1，第 2 条腿（mv1）标记 0x200/表 2；
+# 拨号器 /etc/config/esurfing-dialer 中两腿的 fwmark 必须与此一致。
+# 详情见 ../MULTI_LEG_SETUP_ZH.md
+
+config globals 'globals'
+	option mmx_mask '0x3F00'
+
+config interface 'wan'
+	option enabled '1'
+	list track_ip '223.5.5.5'
+	list track_ip '119.29.29.29'
+	option reliability '1'
+	option count '1'
+	option timeout '4'
+	option interval '10'
+	option failure_interval '5'
+	option recovery_interval '5'
+	option down '3'
+	option up '3'
+
+config interface 'mv1'
+	option enabled '1'
+	list track_ip '223.5.5.5'
+	list track_ip '119.29.29.29'
+	option reliability '1'
+	option count '1'
+	option timeout '4'
+	option interval '10'
+	option failure_interval '5'
+	option recovery_interval '5'
+	option down '3'
+	option up '3'
+
+config member 'wan_m1_w1'
+	option interface 'wan'
+	option metric '1'
+	option weight '1'
+
+config member 'mv1_m1_w1'
+	option interface 'mv1'
+	option metric '1'
+	option weight '1'
+
+config policy 'balanced'
+	option last_resort 'default'
+	list use_member 'wan_m1_w1'
+	list use_member 'mv1_m1_w1'
+
+config rule 'default_rule'
+	option proto 'all'
+	option sticky '0'
+	option use_policy 'balanced'

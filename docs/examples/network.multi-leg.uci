@@ -1,0 +1,21 @@
+# 多腿网络接口示例（占位符，请按实际网口/MAC 修改）
+# 用法：把对应 config 段合并进 /etc/config/network 后 /etc/init.d/network reload
+# 详情见 ../MULTI_LEG_SETUP_ZH.md
+
+config interface 'wan'
+	option device 'eth1'
+	option proto 'dhcp'
+
+config device 'mv1_dev'
+	option name 'mv1'
+	option type 'macvlan'
+	option ifname 'eth1'
+	option macaddr 'AA:BB:CC:DD:EE:02'
+
+config interface 'mv1'
+	option device 'mv1'
+	option proto 'dhcp'
+	option metric '20'
+	option delegate '0'
+	option peerdns '0'
+	option auto '1'

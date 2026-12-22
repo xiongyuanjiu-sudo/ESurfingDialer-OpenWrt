@@ -10,6 +10,7 @@ config leg 'wan'
 	option password ''
 	option sms_code ''
 	option mac ''
+	# H3C web portal auto-login is adapted ONLY for Wuyi University; keep 0 elsewhere.
 	option portal_auto_login '0'
 	option portal_url 'http://172.17.18.2:9092/portal/'
 	option portal_user ''

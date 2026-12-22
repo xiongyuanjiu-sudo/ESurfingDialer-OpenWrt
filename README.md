@@ -2,7 +2,18 @@
 
 纯 Rust（`musl` 静态链接）编写的 OpenWrt / ImmortalWrt **多拨多腿「天翼校园网」（中国电信 ESurfing，CCTP 认证）**自动认证守护进程，并附带纯 JS LuCI 管理界面与全架构 `.ipk` 分发包。
 
-> **适用范围**：适用于使用天翼校园网（天翼客户端 CCTP 认证）的高校；可选的 H3C 网页 Portal 自动登录目前仅针对五邑大学适配。本项目为独立第三方开源实现，与中国电信及任何高校均无隶属或官方合作关系；仅用于技术学习与个人合法校园网接入，请遵守所在学校网络管理规定。
+> ## ⚠️ 重要适用范围（必读）
+>
+> - **CCTP 认证（天翼客户端协议）**：按通用抓包实现，适用于使用天翼校园网的高校（需自行填入本校账号；`captive_url` 等探测地址一般通用）。
+> - **H3C 网页 Portal 自动登录（`portal_auto_login`）：仅适配五邑大学**（Portal 地址 `http://172.17.18.2:9092/portal/`）。**其他学校请务必保持 `portal_auto_login '0'`（默认即为 `0`）**；若本校也需要网页 Portal，请先抓包确认流程并自行修改 `src/portal.rs` 适配，或关闭自动登录改用手动网页登录。不要在非五邑大学环境照抄示例中的 `portal_auto_login '1'`。
+> - **路由器前置配置（macvlan 多拨 + mwan3 分流 + 防火墙 NAT）不在本程序内自动完成**，请参照 [docs/MULTI_LEG_SETUP_ZH.md](docs/MULTI_LEG_SETUP_ZH.md) 与 [docs/examples/](docs/examples/) 手动配置。
+>
+> 本项目为独立第三方开源实现，与中国电信及任何高校均无隶属或官方合作关系；仅用于技术学习与个人合法校园网接入，请遵守所在学校网络管理规定。
+
+## 文档
+
+- [多拨多腿路由环境配置指南](docs/MULTI_LEG_SETUP_ZH.md)：macvlan + mwan3 + 防火墙 NAT + 拨号器双腿 UCI 的完整前置配置、验证步骤与注意事项
+- 示例配置（全部为占位符）：[`docs/examples/`](docs/examples/)（`network.multi-leg.uci`、`mwan3.dual-leg.uci`、`firewall.wan-zone.uci`、`esurfing-dialer.dual-leg.uci`）
 
 ## 上游核心依赖
 
@@ -45,8 +56,8 @@
 可从 [GitHub Releases](https://github.com/xiongyuanjiu-sudo/ESurfingDialer-OpenWrt/releases) 或 [Gitee Releases](https://gitee.com/xiong-yuanjiu/ESurfingDialer-OpenWrt/releases) 下载对应架构包与 `SHA256SUMS.txt`：
 
 ```sh
-opkg install esurfing-dialer_1.0.7-1_aarch64_cortex-a53.ipk
-opkg install luci-app-esurfing-dialer_1.0.7-1_all.ipk
+opkg install esurfing-dialer_1.0.8-1_aarch64_cortex-a53.ipk
+opkg install luci-app-esurfing-dialer_1.0.8-1_all.ipk
 ```
 
 > **实机验证（CMCC RAX3000M / ImmortalWrt 24.10.0，`v1.0.3`）**：`wan` + `mv1` 双腿（`mwan3` 50/50 均衡）已零断流上线；单腿实测 `VmSize=3,928 kB`、`VmRSS≈3.0–3.1 MB`（双腿合并约 6.1 MB）；一次通过 `AES-ECB`、`AES-CBC`、`SM4-CBC`、`ModXTEA-IV`、`3DES-CBC` 五种动态 ZSM v2 协商算法；`keep_interval` 支持 `15–480s` `SIGHUP` 热生效。

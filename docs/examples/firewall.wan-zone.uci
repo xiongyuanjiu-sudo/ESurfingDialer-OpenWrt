@@ -1,0 +1,26 @@
+# 防火墙 wan 区示例：必须包含所有拨号腿接口，并开启 masq（NAT 伪装）
+# 用法：核对 /etc/config/firewall 中 wan 区的 network 列表与 masq
+# fullcone 为可选项，不需要可删除。
+# 详情见 ../MULTI_LEG_SETUP_ZH.md
+
+config defaults
+	option input 'REJECT'
+	option output 'ACCEPT'
+	option forward 'REJECT'
+	# 可选：全锥形 NAT
+	option fullcone '1'
+
+config zone
+	option name 'wan'
+	list network 'wan'
+	list network 'wan6'
+	list network 'mv1'
+	option input 'REJECT'
+	option output 'ACCEPT'
+	option forward 'REJECT'
+	option masq '1'
+	option mtu_fix '1'
+
+config forwarding
+	option src 'lan'
+	option dest 'wan'
