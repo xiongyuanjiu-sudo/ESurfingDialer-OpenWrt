@@ -1,6 +1,7 @@
 mod connectivity;
 mod daemon;
 mod http;
+mod ip_renew;
 mod logger;
 mod net_info;
 mod portal;
@@ -58,6 +59,7 @@ fn main() {
         "reauth" => send_signal_cmd(&args[1..], "USR1"),
         "keep" => send_signal_cmd(&args[1..], "USR2"),
         "reload" => send_signal_cmd(&args[1..], "HUP"),
+        "change-ip" => change_ip_cmd(&args[1..]),
         "set" => set_option_cmd(&args[1..]),
         "list-legs" => list_legs_cmd(),
         "stop" | "term" => send_signal_cmd(&args[1..], "TERM"),
@@ -232,6 +234,22 @@ fn set_option_cmd(args: &[String]) {
     println!("ok: {leg}.{key}={value}");
 }
 
+/// `esurfing-dialer change-ip --leg <name>` — release the leg's DHCP lease and
+/// re-discover (netifd ifdown/ifup), reporting whether the IPv4 changed. The
+/// daemon then re-authenticates on its own via the normal IP-change/hotplug path.
+fn change_ip_cmd(args: &[String]) {
+    let leg = flag_value(args, "--leg").unwrap_or_else(|| "wan".into());
+    match ip_renew::change_ip_for_leg(&leg) {
+        Ok(outcome) => {
+            println!("ok: {}", outcome.message());
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// `esurfing-dialer list-legs` — print configured legs and key options as JSON (no secrets).
 fn list_legs_cmd() {
     let out = std::process::Command::new("uci")
@@ -377,6 +395,7 @@ USAGE:
   esurfing-dialer reauth --leg <name>       # send SIGUSR1
   esurfing-dialer keep   --leg <name>       # send SIGUSR2
   esurfing-dialer reload --leg <name>       # send SIGHUP (hot-reload keep_interval/kick_probe from UCI)
+  esurfing-dialer change-ip --leg <name>    # release DHCP lease + re-discover to get a new IPv4 (30s cooldown)
   esurfing-dialer set    --leg <name> keep_interval <15..480|auto>   # custom KEEP interval, applied live
   esurfing-dialer set    --leg <name> <kick_probe|enabled|debug|reauth_on_ip_change> <0|1>
   esurfing-dialer list-legs                 # configured legs as JSON (no secrets)

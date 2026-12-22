@@ -151,6 +151,12 @@ return view.extend({
 				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [
 					btn('重新认证', 'cbi-button-apply', function() { self.execAction(['reauth', '--leg', name], '已向 ' + name + ' 发送重认证信号 (SIGUSR1)'); }),
 					btn('发送 KEEP', '', function() { self.execAction(['keep', '--leg', name], '已向 ' + name + ' 发送心跳信号 (SIGUSR2)'); }),
+					btn('更换 IP', 'cbi-button-apply', function() {
+						if (!confirm('将释放 ' + name + ' 的 DHCP 租约并重新获取 IP（约 5–15 秒），该腿会短暂断网并自动重新认证；期间另一条腿继续承载流量。确认？')) return;
+						self.execAction(['change-ip', '--leg', name], name + ' 更换 IP').then(function(res) {
+							window.setTimeout(function() { self.refresh(); }, 3000);
+						});
+					}),
 					btn('下线并重连', 'cbi-button-negative', function() {
 						if (!confirm(name + ' 将发送 TERM 下线并由 procd 自动重新拉起认证（每小时最多自动拉起 5 次），确认？')) return;
 						self.execAction(['stop', '--leg', name], '已向 ' + name + ' 发送下线信号 (SIGTERM)，procd 将自动重连');
