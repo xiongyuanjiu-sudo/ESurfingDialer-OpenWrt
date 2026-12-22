@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, Utc};
 use esurfing_core::crypto::utils::sha256_hex_lower;
 use esurfing_core::protocol::constants;
+use esurfing_core::protocol::link_health::{
+    external_online_message, is_link_unreachable_error, link_unreachable_message,
+    PORTAL_LOGGED_RETRY_SECS,
+};
 use esurfing_core::protocol::session::SessionManager;
 use esurfing_core::protocol::state::DialerState;
 use esurfing_core::protocol::xml::{
@@ -122,10 +126,15 @@ pub struct DaemonRunner {
     next_keep_trigger: &'static str,
 
     portal_logged: bool,
+    /// Wall-clock ms of the last standalone-portal success (or last proof of
+    /// progress such as direct internet access). 0 when `portal_logged` is off.
+    portal_logged_at_ms: i64,
     standalone_portal_probed: bool,
     external_online_iface: Option<String>,
     last_external_recheck_ms: i64,
     last_kick_probe_at_ms: i64,
+    /// Consecutive link-unreachable probe cycles (drives exponential backoff).
+    link_unreachable_count: u32,
 
     bound_iface: Option<String>,
     bound_ipv4: Option<String>,
@@ -164,10 +173,12 @@ impl DaemonRunner {
             retry_count: 0,
             next_keep_trigger: "自动",
             portal_logged: false,
+            portal_logged_at_ms: 0,
             standalone_portal_probed: false,
             external_online_iface: None,
             last_external_recheck_ms: 0,
             last_kick_probe_at_ms: 0,
+            link_unreachable_count: 0,
             bound_iface: None,
             bound_ipv4: None,
             bound_http: None,
@@ -266,7 +277,8 @@ impl DaemonRunner {
                 self.logger.info("收到 SIGUSR1，触发重新探测与认证");
                 self.external_online_iface = None;
                 self.standalone_portal_probed = false;
-                self.portal_logged = false;
+                self.clear_portal_latch();
+                self.link_unreachable_count = 0;
                 self.state.write().unwrap().logged = false;
                 self.retry_count = 0;
                 self.poll_interface(true);
@@ -382,7 +394,8 @@ impl DaemonRunner {
             self.retry_count = 0;
             self.external_online_iface = None;
             self.standalone_portal_probed = false;
-            self.portal_logged = false;
+            self.clear_portal_latch();
+            self.link_unreachable_count = 0;
             self.release_http_client();
         } else if ip_changed {
             self.logger.warn(format!(
@@ -393,6 +406,11 @@ impl DaemonRunner {
             self.state.write().unwrap().logged = false;
             self.external_online_iface = None;
             self.standalone_portal_probed = false;
+            self.link_unreachable_count = 0;
+            self.release_http_client();
+        } else if next.ipv4 != self.last_iface_snap.ipv4 {
+            // IPv4 changed while not logged (e.g. DHCP renew after stale lease).
+            self.link_unreachable_count = 0;
             self.release_http_client();
         } else if let Some(ref bound) = self.bound_iface {
             if bound != &next.iface {
@@ -400,7 +418,8 @@ impl DaemonRunner {
                 self.state.write().unwrap().logged = false;
                 self.external_online_iface = None;
                 self.standalone_portal_probed = false;
-                self.portal_logged = false;
+                self.clear_portal_latch();
+                self.link_unreachable_count = 0;
                 self.release_http_client();
             }
         }
@@ -414,6 +433,9 @@ impl DaemonRunner {
     }
 
     fn step(&mut self) -> Duration {
+        // Refresh the interface snapshot right before probing so an IP change
+        // applied by netifd between poll ticks is never used as a stale bind IP.
+        self.poll_interface(false);
         let iface = self.last_iface_snap.clone();
         if !iface.connected || iface.ipv4.as_deref().unwrap_or("").is_empty() {
             self.retry_count = 0;
@@ -453,13 +475,28 @@ impl DaemonRunner {
             let now_ms = Utc::now().timestamp_millis();
             let elapsed = now_ms - self.last_external_recheck_ms;
             if elapsed < 25_000 {
-                let rem = ((25_000 - elapsed + 999) / 1000).max(1);
+                let rem = ((25_000 - elapsed + 999) / 1000).max(1) as u32;
                 self.status.phase = "ExternalOnline".into();
-                self.status.message = format!("已连通公网 · {rem}s 后巡检");
+                self.status.message = external_online_message(self.portal_logged, Some(rem));
                 return Duration::from_secs(1);
             }
             self.last_external_recheck_ms = now_ms;
             self.external_online_iface = None;
+        }
+
+        // Safety latch: a successful standalone-portal login that is followed by
+        // neither CCTP progress nor direct internet access must not loop forever.
+        if self.portal_logged && !self.session.is_initialized {
+            let now_ms = Utc::now().timestamp_millis();
+            if self.portal_logged_at_ms > 0
+                && now_ms - self.portal_logged_at_ms >= PORTAL_LOGGED_RETRY_SECS * 1000
+            {
+                self.logger.warn(format!(
+                    "网页 Portal 登录已超过 {PORTAL_LOGGED_RETRY_SECS}s 仍未进入 CCTP 认证或直连公网，重置 Portal 登录状态并重试"
+                ));
+                self.clear_portal_latch();
+                self.standalone_portal_probed = false;
+            }
         }
 
         if !self.standalone_portal_probed
@@ -499,10 +536,12 @@ impl DaemonRunner {
             &client,
             self.cfg.captive_url.clone(),
         );
+        let mut probe_error: Option<String> = None;
         let mut status = match conn.detect_connectivity(None) {
             Ok(s) => s,
             Err(e) => {
                 self.logger.error(format!("连通性探测失败: {e}"));
+                probe_error = Some(e);
                 ConnectivityStatus::RequestError
             }
         };
@@ -526,6 +565,12 @@ impl DaemonRunner {
 
         match status {
             ConnectivityStatus::Success => {
+                self.link_unreachable_count = 0;
+                if self.portal_logged && self.portal_logged_at_ms > 0 {
+                    // Direct internet access proves the post-portal upstream is open
+                    // right now; keep the latch alive without re-logging in.
+                    self.portal_logged_at_ms = Utc::now().timestamp_millis();
+                }
                 if !self.session.is_initialized {
                     self.external_online_iface = Some(iface.iface.clone());
                     self.last_external_recheck_ms = Utc::now().timestamp_millis();
@@ -534,7 +579,7 @@ impl DaemonRunner {
                         iface.iface
                     ));
                     self.status.phase = "ExternalOnline".into();
-                    self.status.message = "已连通公网 · 每 25s 巡检".into();
+                    self.status.message = external_online_message(self.portal_logged, None);
                 } else if self.should_reauthorize() {
                     self.begin_authorization(&iface);
                 }
@@ -542,6 +587,7 @@ impl DaemonRunner {
             }
             ConnectivityStatus::RequireAuthorization => {
                 self.external_online_iface = None;
+                self.link_unreachable_count = 0;
                 if !self.cfg.has_credentials() {
                     self.status.phase = "ErrorBackoff".into();
                     self.status.message = "检测到天翼校园网，但未配置账号或密码".into();
@@ -564,8 +610,9 @@ impl DaemonRunner {
             }
             ConnectivityStatus::RequirePortalLogin => {
                 self.external_online_iface = None;
+                self.link_unreachable_count = 0;
                 self.state.write().unwrap().logged = false;
-                self.portal_logged = false;
+                self.clear_portal_latch();
                 self.handle_standalone_portal(&iface);
                 if self.cfg.portal_auto_login {
                     Duration::from_secs(2)
@@ -574,6 +621,26 @@ impl DaemonRunner {
                 }
             }
             ConnectivityStatus::RequestError => {
+                // Link-level unreachability (stale DHCP lease, gateway gone) is
+                // not an authentication problem: report it as such and back off
+                // instead of hammering the portal every few seconds.
+                if probe_error
+                    .as_deref()
+                    .map(is_link_unreachable_error)
+                    .unwrap_or(false)
+                {
+                    self.link_unreachable_count = self.link_unreachable_count.saturating_add(1);
+                    let backoff_sec = link_unreachable_backoff_sec(self.link_unreachable_count);
+                    let ip = iface.ipv4.as_deref().unwrap_or("");
+                    self.status.phase = "LinkUnreachable".into();
+                    self.status.message = format!(
+                        "{}（{}s 后重试）",
+                        link_unreachable_message(&iface.iface, ip),
+                        backoff_sec
+                    );
+                    return Duration::from_secs(backoff_sec as u64);
+                }
+                self.link_unreachable_count = 0;
                 if self.cfg.portal_auto_login
                     && !self.cfg.portal_url.trim().is_empty()
                     && !self.portal_logged
@@ -584,6 +651,11 @@ impl DaemonRunner {
                     ));
                     self.handle_standalone_portal(&iface);
                     Duration::from_secs(3)
+                } else if self.portal_logged {
+                    self.status.phase = "ErrorBackoff".into();
+                    self.status.message =
+                        "网页 Portal 已登录但上游尚未放行，稍后重试".into();
+                    Duration::from_secs(5)
                 } else {
                     self.status.phase = "ErrorBackoff".into();
                     self.status.message = "探测未返回认证配置，5s 后重试".into();
@@ -620,6 +692,8 @@ impl DaemonRunner {
             g.logged = false;
             g.rotate_client_id();
         }
+        // A new CCTP attempt supersedes any earlier standalone-portal latch.
+        self.clear_portal_latch();
         self.logger.info("已轮换新 Client-ID，开始 CCTP 完整认证");
         self.authorize(iface);
     }
@@ -705,6 +779,7 @@ impl DaemonRunner {
 
         let now_ms = Utc::now().timestamp_millis();
         self.retry_count = 0;
+        self.link_unreachable_count = 0;
         self.last_keep_at_ms = now_ms;
         self.last_kick_probe_at_ms = now_ms;
         self.connected_since_ms = now_ms;
@@ -872,7 +947,7 @@ impl DaemonRunner {
                 self.logger
                     .warn("检测到当前设备已被踢下线（网关要求重新认证），立即自动重连");
                 self.state.write().unwrap().logged = false;
-                self.portal_logged = false;
+                self.clear_portal_latch();
                 self.standalone_portal_probed = false;
                 self.external_online_iface = None;
                 self.clear_session_file();
@@ -1035,14 +1110,37 @@ impl DaemonRunner {
                 } else {
                     self.logger.info("独立 H3C Portal 登录成功，等待跳转 CCTP");
                 }
-                self.portal_logged = true;
+                self.mark_portal_logged();
             }
             Err(e) => {
                 self.logger.error(format!("独立 H3C Portal 登录失败: {e}"));
-                self.status.phase = "ErrorBackoff".into();
-                self.status.message = "网页 Portal 登录失败，稍后重试".into();
+                if is_link_unreachable_error(&e) {
+                    // The portal itself is unreachable at the link layer: surface that
+                    // instead of blaming the portal credentials.
+                    self.status.phase = "LinkUnreachable".into();
+                    self.status.message = link_unreachable_message(
+                        &iface.iface,
+                        iface.ipv4.as_deref().unwrap_or(""),
+                    );
+                } else {
+                    self.status.phase = "ErrorBackoff".into();
+                    self.status.message = "网页 Portal 登录失败，稍后重试".into();
+                }
             }
         }
+    }
+
+    /// Record a successful standalone-portal login with a fresh timestamp so the
+    /// latch timeout is anchored to this login.
+    fn mark_portal_logged(&mut self) {
+        self.portal_logged = true;
+        self.portal_logged_at_ms = Utc::now().timestamp_millis();
+    }
+
+    /// Forget the standalone-portal latch and its timestamp.
+    fn clear_portal_latch(&mut self) {
+        self.portal_logged = false;
+        self.portal_logged_at_ms = 0;
     }
 
     fn ensure_http_client(
@@ -1269,6 +1367,32 @@ fn auth_retry_delay_ms(retry_count: u32) -> u64 {
         3 => 10_000,
         4 => 20_000,
         _ => 30_000,
+    }
+}
+
+/// Backoff for a link that cannot even reach its gateway (stale DHCP lease).
+/// Keeps escalating to 30s so the log does not flood and the DHCP client has
+/// time to renew on its own.
+pub fn link_unreachable_backoff_sec(count: u32) -> u32 {
+    match count {
+        0..=1 => 5,
+        2 => 10,
+        3 => 20,
+        _ => 30,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_unreachable_backoff_escalates_and_caps() {
+        assert_eq!(link_unreachable_backoff_sec(1), 5);
+        assert_eq!(link_unreachable_backoff_sec(2), 10);
+        assert_eq!(link_unreachable_backoff_sec(3), 20);
+        assert_eq!(link_unreachable_backoff_sec(4), 30);
+        assert_eq!(link_unreachable_backoff_sec(99), 30);
     }
 }
 

@@ -29,6 +29,7 @@ function phaseBadge(phase, logged, enabled) {
 	else if (phase === 'Probing' || phase === 'Authenticating') { color = '#f59e0b'; text = '正在探测/认证'; }
 	else if (phase === 'WaitingSms') { color = '#f59e0b'; text = '等待短信验证码'; }
 	else if (phase === 'ErrorBackoff') { color = '#ef4444'; text = '失败退避重试'; }
+	else if (phase === 'LinkUnreachable') { color = '#ef4444'; text = '接口不可达'; }
 	else if (phase === 'WaitingNetwork') { color = '#64748b'; text = '等待接口接入'; }
 	else if (phase === 'Stopped') { color = '#64748b'; text = '已停止'; }
 	return { color: color, text: text };
