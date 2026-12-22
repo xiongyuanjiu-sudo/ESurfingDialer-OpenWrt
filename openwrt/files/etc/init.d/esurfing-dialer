@@ -13,8 +13,9 @@ RUNDIR=/tmp/run
 HOT_LEGS=""
 
 leg_signature() {
-	# Hash of every option except runtime-hot `keep_interval` (so changing it never restarts the leg).
-	uci -q show "$CONF.$1" | grep -v "\.keep_interval=" | md5sum | cut -d' ' -f1
+	# Hash of every option except runtime-hot ones (keep_interval / auto_renew_lease /
+	# public_ip_url are applied via SIGHUP, so changing them never restarts the leg).
+	uci -q show "$CONF.$1" | grep -vE "\.(keep_interval|auto_renew_lease|public_ip_url)=" | md5sum | cut -d' ' -f1
 }
 
 start_leg() {

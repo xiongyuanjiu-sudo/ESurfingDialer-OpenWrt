@@ -21,6 +21,8 @@
 - **自定义保活间隔（15–480 秒）**：UCI `keep_interval`（`0` = 跟随服务端 `keep-retry`），在 LuCI「运行状态」页用滑块/数字框即时设置，或 `esurfing-dialer set --leg <腿> keep_interval <秒|auto>`；通过 `SIGHUP` **热生效，不触发重新认证**。注意设置值大于服务端要求时，服务端可能判定超时踢下线（守护进程会打印警告）。
 - **精细化控制面板**：LuCI「运行状态」按腿提供重新认证 / 立即 KEEP / 更换 IP / 下线重连 / 启用停用 / 短信验证码提交 / 保活间隔调节，以及全部重认证、重载配置、重启服务、复制诊断信息（不含密码）和日志筛选；`reload` 只重启身份/网卡/fwmark 变更的腿，其余腿保持在线热更新。
 - **一键更换公网 IP**：LuCI 每腿「更换 IP」按钮或 `esurfing-dialer change-ip --leg <腿>`，对该腿对应的 netifd DHCP 接口执行释放 + 重新获取（`ifdown`/`ifup`），等待并报告新 IPv4；30 秒冷却（`/tmp/run/esurfing-dialer-<腿>.iprenew`），IP 变更后守护进程自动重新 Portal + CCTP 认证，只需切换一条腿即可降低断网影响。
+- **陈旧 DHCP 租约自动自愈（v1.0.7+）**：同一条腿连续 2 次探测到链路层硬错误（`host is unreachable` 等，网关 ARP 失效，通常是守护进程重启/升级后旧租约失效）且接口仍有 IPv4 时，守护进程自动对该腿 netifd DHCP 逻辑接口执行一次 `ifdown` + `ifup` 重新获取租约，随后经 hotplug `SIGUSR1` 自动重新认证；复用 30 秒冷却文件避免与手动 `change-ip` 冲突，自动重试间隔按 5→10→20→30 分钟递进（链路恢复后清零），可用 UCI `auto_renew_lease '0'` 关闭（默认开启，SIGHUP 热生效）。普通超时（portal 慢、上游故障）不会触发。
+- **公网出口 IP 显示（v1.0.7+）**：校园网 DHCP 地址（`100.2.x.x`）不是外网看到的地址。守护进程在该腿联网后每 60 秒通过绑定本腿接口/fwmark 的 HTTP 回显（`ip.3322.net`→`members.3322.org`→`ip.sb`，可用 `public_ip_url` 覆盖）查询真实公网出口 IP，写入状态 JSON 的 `public_ip` / `public_ip_at_ms`（接口地址变化或断链时清空重查），LuCI「运行状态」每腿显示「公网出口 IP」；也可用 `esurfing-dialer public-ip --leg <腿>` 一次性查询。
 - **兼容旧 Go JSON 配置**：`daemon -c /etc/esurfingdialer-mv1.json` 直接兼容 `bind_interface`、`portal_mac`、`bind_fwmark`（字符串 `"0x200"` 或数字）与 `log_level`。
 - **保留排障日志**：默认输出到 `syslog`（`logread -e esurfing-dialer`），`start`/`restart` 绝不清空历史日志。
 - **纯 JS LuCI 管理界面**：适配 OpenWrt 22.03 / 23.05 / 24.10 与 ImmortalWrt 24.10（CMCC RAX3000M 等）。
@@ -43,8 +45,8 @@
 可从 [GitHub Releases](https://github.com/xiongyuanjiu-sudo/ESurfingDialer-OpenWrt/releases) 或 [Gitee Releases](https://gitee.com/xiong-yuanjiu/ESurfingDialer-OpenWrt/releases) 下载对应架构包与 `SHA256SUMS.txt`：
 
 ```sh
-opkg install esurfing-dialer_1.0.6-1_aarch64_cortex-a53.ipk
-opkg install luci-app-esurfing-dialer_1.0.6-1_all.ipk
+opkg install esurfing-dialer_1.0.7-1_aarch64_cortex-a53.ipk
+opkg install luci-app-esurfing-dialer_1.0.7-1_all.ipk
 ```
 
 > **实机验证（CMCC RAX3000M / ImmortalWrt 24.10.0，`v1.0.3`）**：`wan` + `mv1` 双腿（`mwan3` 50/50 均衡）已零断流上线；单腿实测 `VmSize=3,928 kB`、`VmRSS≈3.0–3.1 MB`（双腿合并约 6.1 MB）；一次通过 `AES-ECB`、`AES-CBC`、`SM4-CBC`、`ModXTEA-IV`、`3DES-CBC` 五种动态 ZSM v2 协商算法；`keep_interval` 支持 `15–480s` `SIGHUP` 热生效。
@@ -65,9 +67,10 @@ esurfing-dialer reauth --leg wan        # 发送 SIGUSR1 立即重认证
 esurfing-dialer keep   --leg wan        # 发送 SIGUSR2 立即发 KEEP
 esurfing-dialer reload --leg wan        # 发送 SIGHUP，热更新 keep_interval / kick_probe（不重新认证）
 esurfing-dialer change-ip --leg wan     # 释放 DHCP 租约并重新获取 IP（30s 冷却，IP 变更后自动重认证）
+esurfing-dialer public-ip --leg wan     # 经本腿查询真实公网出口 IP（一次性；状态 JSON 的 ipv4 只是内网 DHCP 地址）
 esurfing-dialer set --leg wan keep_interval 120   # 自定义保活间隔 15–480 秒，热生效
 esurfing-dialer set --leg wan keep_interval auto  # 跟随服务端下发的 keep-retry
-esurfing-dialer set --leg wan enabled 0           # 停用/启用某条腿（kick_probe/debug/reauth_on_ip_change 同理）
+esurfing-dialer set --leg wan enabled 0           # 停用/启用某条腿（kick_probe/debug/reauth_on_ip_change/auto_renew_lease 同理）
 esurfing-dialer list-legs               # 以 JSON 列出已配置的腿（不含密码）
 esurfing-dialer stop   --leg wan        # 发送 SIGTERM 快速下线
 esurfing-dialer sms    --leg wan 123456 # 提交短信验证码

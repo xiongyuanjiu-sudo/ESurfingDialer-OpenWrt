@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,7 @@ use crate::http::{DialerHttpClient, HttpError};
 use crate::logger::Logger;
 use crate::net_info::{normalize_mac, query_interface, InterfaceSnapshot};
 use crate::portal::PortalClient;
+use crate::public_ip;
 use crate::sms::SmsClient;
 use crate::uci::LegConfig;
 
@@ -76,6 +77,16 @@ pub struct DaemonStatus {
     pub connected_since_ms: i64,
     pub retry_count: u32,
     pub pending_sms: bool,
+    /// Public egress IP observed through the internet echo endpoint (NOT the campus
+    /// DHCP address in `ipv4`). Empty until the leg has internet access and the
+    /// background lookup has completed.
+    #[serde(default)]
+    pub public_ip: String,
+    #[serde(default)]
+    pub public_ip_at_ms: i64,
+    /// Number of automatic stale-lease renewals (ifdown+ifup) performed by the daemon.
+    #[serde(default)]
+    pub auto_renew_count: u32,
     pub updated_at_ms: i64,
 }
 
@@ -135,6 +146,14 @@ pub struct DaemonRunner {
     last_kick_probe_at_ms: i64,
     /// Consecutive link-unreachable probe cycles (drives exponential backoff).
     link_unreachable_count: u32,
+    /// Automatic stale-lease recovery state.
+    auto_renew_attempts: u32,
+    auto_renew_last_attempt_ms: i64,
+    /// Background public-IP lookup state.
+    public_ip_slot: Arc<Mutex<Option<Result<(String, String), String>>>>,
+    public_ip_inflight: Arc<AtomicBool>,
+    public_ip_query_ipv4: String,
+    last_public_ip_query_ms: i64,
 
     bound_iface: Option<String>,
     bound_ipv4: Option<String>,
@@ -179,6 +198,12 @@ impl DaemonRunner {
             last_external_recheck_ms: 0,
             last_kick_probe_at_ms: 0,
             link_unreachable_count: 0,
+            auto_renew_attempts: 0,
+            auto_renew_last_attempt_ms: 0,
+            public_ip_slot: Arc::new(Mutex::new(None)),
+            public_ip_inflight: Arc::new(AtomicBool::new(false)),
+            public_ip_query_ipv4: String::new(),
+            last_public_ip_query_ms: 0,
             bound_iface: None,
             bound_ipv4: None,
             bound_http: None,
@@ -240,13 +265,21 @@ impl DaemonRunner {
                 let old = self.cfg.keep_interval;
                 self.cfg.keep_interval = new_cfg.keep_interval;
                 self.cfg.kick_probe = new_cfg.kick_probe;
+                self.cfg.auto_renew_lease = new_cfg.auto_renew_lease;
+                let public_ip_changed = self.cfg.public_ip_url != new_cfg.public_ip_url;
+                self.cfg.public_ip_url = new_cfg.public_ip_url;
                 self.logger.info(format!(
-                    "收到 SIGHUP，已热更新: keep_interval {old} -> {} (生效 {}s{})，kick_probe={}",
+                    "收到 SIGHUP，已热更新: keep_interval {old} -> {} (生效 {}s{})，kick_probe={}，auto_renew_lease={}",
                     self.cfg.keep_interval,
                     self.effective_keep_sec(),
                     if self.cfg.keep_interval_override().is_none() { "，跟随服务端" } else { "" },
-                    self.cfg.kick_probe
+                    self.cfg.kick_probe,
+                    self.cfg.auto_renew_lease
                 ));
+                if public_ip_changed {
+                    // Force a fresh egress-IP lookup with the new endpoint next tick.
+                    self.last_public_ip_query_ms = 0;
+                }
                 self.warn_if_keep_exceeds_server();
                 let online = self.state.read().unwrap().logged && self.session.is_initialized;
                 if online {
@@ -366,6 +399,14 @@ impl DaemonRunner {
         if !force && next == self.last_iface_snap {
             return;
         }
+        if next.ipv4 != self.last_iface_snap.ipv4
+            || next.connected != self.last_iface_snap.connected
+        {
+            // Lease changed or link dropped: the previously observed egress IP is stale.
+            self.status.public_ip.clear();
+            self.status.public_ip_at_ms = 0;
+            self.last_public_ip_query_ms = 0;
+        }
 
         let prev_ip = self.state.read().unwrap().user_ip.clone();
         let logged = self.state.read().unwrap().logged;
@@ -446,6 +487,8 @@ impl DaemonRunner {
             self.status.retry_count = 0;
             return Duration::from_secs(2);
         }
+
+        self.tick_public_ip(&iface);
 
         let is_logged = self.state.read().unwrap().logged;
         if is_logged && self.session.is_initialized {
@@ -566,6 +609,7 @@ impl DaemonRunner {
         match status {
             ConnectivityStatus::Success => {
                 self.link_unreachable_count = 0;
+                self.auto_renew_attempts = 0;
                 if self.portal_logged && self.portal_logged_at_ms > 0 {
                     // Direct internet access proves the post-portal upstream is open
                     // right now; keep the latch alive without re-logging in.
@@ -588,6 +632,7 @@ impl DaemonRunner {
             ConnectivityStatus::RequireAuthorization => {
                 self.external_online_iface = None;
                 self.link_unreachable_count = 0;
+                self.auto_renew_attempts = 0;
                 if !self.cfg.has_credentials() {
                     self.status.phase = "ErrorBackoff".into();
                     self.status.message = "检测到天翼校园网，但未配置账号或密码".into();
@@ -611,6 +656,7 @@ impl DaemonRunner {
             ConnectivityStatus::RequirePortalLogin => {
                 self.external_online_iface = None;
                 self.link_unreachable_count = 0;
+                self.auto_renew_attempts = 0;
                 self.state.write().unwrap().logged = false;
                 self.clear_portal_latch();
                 self.handle_standalone_portal(&iface);
@@ -630,6 +676,9 @@ impl DaemonRunner {
                     .unwrap_or(false)
                 {
                     self.link_unreachable_count = self.link_unreachable_count.saturating_add(1);
+                    if self.maybe_auto_renew_lease(&iface) {
+                        return Duration::from_secs(2);
+                    }
                     let backoff_sec = link_unreachable_backoff_sec(self.link_unreachable_count);
                     let ip = iface.ipv4.as_deref().unwrap_or("");
                     self.status.phase = "LinkUnreachable".into();
@@ -670,6 +719,123 @@ impl DaemonRunner {
         self.session.is_initialized
             && !logged
             && (!self.keep_url.is_empty() || !self.term_url.is_empty())
+    }
+
+    /// Stale DHCP lease self-healing: after repeated hard link-unreachable probes
+    /// (gateway ARP gone while the interface still holds an old IPv4), bounce the
+    /// leg's netifd DHCP interface once (`ifdown` + `ifup`). Guarded by:
+    /// - UCI `auto_renew_lease` (default on),
+    /// - 2 consecutive hard-error probe cycles (~15s+) before acting,
+    /// - the shared 30s lease-renew cooldown file used by `change-ip`,
+    /// - escalating per-leg backoff (5 min, 10 min, 20 min, 30 min) that resets
+    ///   as soon as a probe stops reporting hard link errors.
+    fn maybe_auto_renew_lease(&mut self, iface: &InterfaceSnapshot) -> bool {
+        if !self.cfg.auto_renew_lease {
+            return false;
+        }
+        if self.link_unreachable_count < AUTO_RENEW_AFTER_CYCLES {
+            return false;
+        }
+        if other_leg_link_unreachable(&self.cfg.leg, &self.cfg.status_path()) {
+            // Another leg is unreachable at the same time: that points at the campus
+            // network upstream rather than this leg's lease, so don't bounce interfaces.
+            return false;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let wait_sec = auto_renew_backoff_sec(self.auto_renew_attempts);
+        if self.auto_renew_last_attempt_ms > 0
+            && now_ms - self.auto_renew_last_attempt_ms < wait_sec * 1000
+        {
+            return false;
+        }
+        self.auto_renew_last_attempt_ms = now_ms;
+        match crate::ip_renew::trigger_lease_renew(&self.cfg.leg, &iface.iface) {
+            Ok(logical) => {
+                let cycles = self.link_unreachable_count;
+                self.auto_renew_attempts = self.auto_renew_attempts.saturating_add(1);
+                self.link_unreachable_count = 0;
+                self.status.auto_renew_count = self.status.auto_renew_count.saturating_add(1);
+                self.status.phase = "LinkUnreachable".into();
+                self.status.message = format!(
+                    "连续 {cycles} 次链路不可达（疑似 DHCP 租约失效）：已自动重新获取租约（ifdown/ifup {logical}），等待新地址"
+                );
+                self.logger.warn(format!(
+                    "连续 {cycles} 次探测到链路不可达（疑似陈旧 DHCP 租约），自动执行 ifdown/ifup {logical} 重新获取租约（累计 {} 次）",
+                    self.status.auto_renew_count
+                ));
+                true
+            }
+            Err(e) => {
+                if e.contains("过于频繁") {
+                    // Shared 30s cooldown with manual `change-ip`: let the normal
+                    // link-unreachable backoff wait it out without burning an attempt.
+                    self.auto_renew_last_attempt_ms = 0;
+                } else {
+                    self.auto_renew_attempts = self.auto_renew_attempts.saturating_add(1);
+                }
+                self.logger.warn(format!("自动重新获取 DHCP 租约失败: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Periodic public egress IP lookup (background thread, bound to this leg's
+    /// interface/fwmark/source IP). Runs only while the leg has internet access
+    /// (CCTP Online or ExternalOnline) so a captive portal page is never mistaken
+    /// for an echo response.
+    fn tick_public_ip(&mut self, iface: &InterfaceSnapshot) {
+        let done = self.public_ip_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = done {
+            let current = iface.ipv4.clone().unwrap_or_default();
+            if self.public_ip_query_ipv4 != current {
+                // The lease changed while the lookup was in flight; discard the stale result.
+                return;
+            }
+            match res {
+                Ok((ip, src)) => {
+                    if self.status.public_ip != ip {
+                        self.logger.info(format!("公网出口 IP: {ip}（via {src}）"));
+                    }
+                    self.status.public_ip = ip;
+                    self.status.public_ip_at_ms = Utc::now().timestamp_millis();
+                }
+                Err(e) => self.logger.debug(format!("公网出口 IP 查询失败: {e}")),
+            }
+        }
+        let cctp_online = {
+            let g = self.state.read().unwrap();
+            g.logged
+        } && self.session.is_initialized;
+        let external = self.external_online_iface.as_deref() == Some(iface.iface.as_str());
+        if !(cctp_online || external) {
+            return;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        if self.public_ip_inflight.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.last_public_ip_query_ms > 0
+            && now_ms - self.last_public_ip_query_ms < public_ip::PUBLIC_IP_REFRESH_SECS * 1000
+        {
+            return;
+        }
+        let client = match self.ensure_http_client(&iface.iface, iface.ipv4.as_deref()) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        self.last_public_ip_query_ms = now_ms;
+        self.public_ip_query_ipv4 = iface.ipv4.clone().unwrap_or_default();
+        self.public_ip_inflight.store(true, Ordering::SeqCst);
+        let slot = self.public_ip_slot.clone();
+        let inflight = self.public_ip_inflight.clone();
+        let url = self.cfg.public_ip_url.clone();
+        thread::spawn(move || {
+            let res = public_ip::query_public_ip(&client, &url);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+            inflight.store(false, Ordering::SeqCst);
+        });
     }
 
     fn begin_authorization(&mut self, iface: &InterfaceSnapshot) {
@@ -1370,6 +1536,57 @@ fn auth_retry_delay_ms(retry_count: u32) -> u64 {
     }
 }
 
+/// Consecutive hard link-unreachable probe cycles before the daemon automatically
+/// bounces the leg's DHCP interface to obtain a fresh lease.
+pub const AUTO_RENEW_AFTER_CYCLES: u32 = 2;
+
+/// True when another leg's status JSON in the same run directory currently reports
+/// `phase == "LinkUnreachable"` (upstream-wide failure, not this leg's stale lease).
+pub fn other_leg_link_unreachable(current_leg: &str, own_status_path: &str) -> bool {
+    let Some(dir) = Path::new(own_status_path).parent() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let own_name = format!("esurfing-dialer-{}.json", crate::uci::sanitize_leg(current_leg));
+    let mut statuses: Vec<(String, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == own_name || !name.starts_with("esurfing-dialer-") || !name.ends_with(".json") {
+            continue;
+        }
+        if name.ends_with(".session.json") {
+            continue;
+        }
+        let phase = fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        statuses.push((name, phase));
+    }
+    any_other_leg_link_unreachable(&own_name, &statuses)
+}
+
+/// Pure helper for `other_leg_link_unreachable` (unit-tested).
+pub fn any_other_leg_link_unreachable(own_name: &str, statuses: &[(String, String)]) -> bool {
+    statuses
+        .iter()
+        .any(|(name, phase)| name != own_name && phase == "LinkUnreachable")
+}
+
+/// Escalating wait between automatic stale-lease renewals for one leg
+/// (resets once the link stops reporting hard errors).
+pub fn auto_renew_backoff_sec(attempts: u32) -> i64 {
+    match attempts {
+        0 => 300,
+        1 => 600,
+        2 => 1200,
+        _ => 1800,
+    }
+}
+
 /// Backoff for a link that cannot even reach its gateway (stale DHCP lease).
 /// Keeps escalating to 30s so the log does not flood and the DHCP client has
 /// time to renew on its own.
@@ -1385,6 +1602,34 @@ pub fn link_unreachable_backoff_sec(count: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_unreachable_guard_skips_only_other_legs() {
+        let own = "esurfing-dialer-mv1.json";
+        assert!(!any_other_leg_link_unreachable(own, &[]));
+        assert!(!any_other_leg_link_unreachable(
+            own,
+            &[("esurfing-dialer-wan.json".into(), "Online".into())]
+        ));
+        assert!(any_other_leg_link_unreachable(
+            own,
+            &[("esurfing-dialer-wan.json".into(), "LinkUnreachable".into())]
+        ));
+        // Own leg being LinkUnreachable must not count as "another leg".
+        assert!(!any_other_leg_link_unreachable(
+            own,
+            &[(own.into(), "LinkUnreachable".into())]
+        ));
+    }
+
+    #[test]
+    fn auto_renew_backoff_escalates_and_caps() {
+        assert_eq!(auto_renew_backoff_sec(0), 300);
+        assert_eq!(auto_renew_backoff_sec(1), 600);
+        assert_eq!(auto_renew_backoff_sec(2), 1200);
+        assert_eq!(auto_renew_backoff_sec(3), 1800);
+        assert_eq!(auto_renew_backoff_sec(99), 1800);
+    }
 
     #[test]
     fn link_unreachable_backoff_escalates_and_caps() {

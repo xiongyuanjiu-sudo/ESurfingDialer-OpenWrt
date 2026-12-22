@@ -5,6 +5,7 @@ mod ip_renew;
 mod logger;
 mod net_info;
 mod portal;
+mod public_ip;
 mod sms;
 mod uci;
 
@@ -60,6 +61,7 @@ fn main() {
         "keep" => send_signal_cmd(&args[1..], "USR2"),
         "reload" => send_signal_cmd(&args[1..], "HUP"),
         "change-ip" => change_ip_cmd(&args[1..]),
+        "public-ip" => public_ip_cmd(&args[1..]),
         "set" => set_option_cmd(&args[1..]),
         "list-legs" => list_legs_cmd(),
         "stop" | "term" => send_signal_cmd(&args[1..], "TERM"),
@@ -153,7 +155,14 @@ fn run_daemon(args: &[String]) {
 /// Runtime-hot keys (`keep_interval`, `kick_probe`) are applied via SIGHUP without re-authentication;
 /// other keys trigger a procd reload (only affected legs restart).
 fn set_option_cmd(args: &[String]) {
-    const ALLOWED: &[&str] = &["keep_interval", "kick_probe", "enabled", "debug", "reauth_on_ip_change"];
+    const ALLOWED: &[&str] = &[
+        "keep_interval",
+        "kick_probe",
+        "enabled",
+        "debug",
+        "reauth_on_ip_change",
+        "auto_renew_lease",
+    ];
     let leg = sanitize_leg(&flag_value(args, "--leg").unwrap_or_else(|| "wan".into()));
     let positional: Vec<&String> = {
         let mut skip = false;
@@ -175,7 +184,7 @@ fn set_option_cmd(args: &[String]) {
         v
     };
     if positional.len() != 2 {
-        eprintln!("usage: esurfing-dialer set --leg <name> <keep_interval|kick_probe|enabled|debug|reauth_on_ip_change> <value>");
+        eprintln!("usage: esurfing-dialer set --leg <name> <keep_interval|kick_probe|enabled|debug|reauth_on_ip_change|auto_renew_lease> <value>");
         std::process::exit(2);
     }
     let key = positional[0].as_str();
@@ -225,7 +234,7 @@ fn set_option_cmd(args: &[String]) {
         eprintln!("uci set/commit failed");
         std::process::exit(1);
     }
-    if matches!(key, "keep_interval" | "kick_probe") {
+    if matches!(key, "keep_interval" | "kick_probe" | "auto_renew_lease") {
         send_signal_cmd(&["--leg".to_string(), leg.clone()], "HUP");
     } else if !run(&["/etc/init.d/esurfing-dialer", "reload"]) {
         eprintln!("saved, but /etc/init.d/esurfing-dialer reload failed");
@@ -245,6 +254,47 @@ fn change_ip_cmd(args: &[String]) {
         }
         Err(e) => {
             eprintln!("{e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `esurfing-dialer public-ip --leg <name>` — query the public egress IP through
+/// the leg's bound interface/fwmark (one-shot; the daemon also refreshes it every
+/// 60s into the status JSON `public_ip` field while the leg is online).
+fn public_ip_cmd(args: &[String]) {
+    let leg = sanitize_leg(&flag_value(args, "--leg").unwrap_or_else(|| "wan".into()));
+    let cfg = match LegConfig::load_uci(&leg) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let snap = net_info::query_interface(&cfg.iface);
+    if !snap.connected {
+        eprintln!("接口 {} 未就绪（无 IPv4）", cfg.iface);
+        std::process::exit(1);
+    }
+    let logger = Logger::new(cfg.leg.clone(), Level::Warn);
+    let state = Arc::new(std::sync::RwLock::new(esurfing_core::protocol::state::DialerState::default()));
+    let client = match http::DialerHttpClient::new(
+        state,
+        logger,
+        snap.ipv4.clone(),
+        Some(snap.iface.clone()),
+        cfg.bind_fwmark,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    match public_ip::query_public_ip(&client, &cfg.public_ip_url) {
+        Ok((ip, src)) => println!("{ip} (via {src})"),
+        Err(e) => {
+            eprintln!("公网出口 IP 查询失败: {e}");
             std::process::exit(1);
         }
     }
@@ -396,6 +446,7 @@ USAGE:
   esurfing-dialer keep   --leg <name>       # send SIGUSR2
   esurfing-dialer reload --leg <name>       # send SIGHUP (hot-reload keep_interval/kick_probe from UCI)
   esurfing-dialer change-ip --leg <name>    # release DHCP lease + re-discover to get a new IPv4 (30s cooldown)
+  esurfing-dialer public-ip --leg <name>    # query the public egress IP through this leg (one-shot)
   esurfing-dialer set    --leg <name> keep_interval <15..480|auto>   # custom KEEP interval, applied live
   esurfing-dialer set    --leg <name> <kick_probe|enabled|debug|reauth_on_ip_change> <0|1>
   esurfing-dialer list-legs                 # configured legs as JSON (no secrets)

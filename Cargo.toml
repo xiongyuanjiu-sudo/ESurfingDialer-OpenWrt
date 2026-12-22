@@ -1,6 +1,6 @@
 [package]
 name = "esurfing-dialer-openwrt"
-version = "1.0.6"
+version = "1.0.7"
 edition = "2021"
 description = "ESurfingDialer OpenWrt/ImmortalWrt multi-leg daemon (CCTP + optional H3C Portal) written in pure Rust"
 license = "MIT"

@@ -103,6 +103,7 @@ return view.extend({
 		r.badge = E('span', { 'style': 'display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;font-weight:600;color:#fff;' });
 		r.info1 = E('div');
 		r.info2 = E('div');
+		r.info2pub = E('div');
 		r.info3 = E('div');
 		r.toggleBtn = btn('', '', function() {
 			var cur = r.enabled ? '0' : '1';
@@ -164,7 +165,7 @@ return view.extend({
 					r.toggleBtn
 				])
 			]),
-			E('div', { 'style': 'margin-top:10px;font-size:13px;line-height:1.7;color:#374151;' }, [r.info1, r.info2, r.info3]),
+			E('div', { 'style': 'margin-top:10px;font-size:13px;line-height:1.7;color:#374151;' }, [r.info1, r.info2, r.info2pub, r.info3]),
 			E('div', { 'style': 'margin-top:10px;padding-top:10px;border-top:1px dashed #d1d5db;' }, [
 				E('div', { 'style': 'font-weight:600;font-size:13px;margin-bottom:6px;' }, 'KEEP 保活间隔（' + KEEP_MIN + '–' + KEEP_MAX + ' 秒）'),
 				E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
@@ -199,7 +200,10 @@ return view.extend({
 
 		if (st) {
 			r.info1.textContent = '状态：' + (st.message || '-') + (st.retry_count ? '  |  重试 ' + st.retry_count + ' 次' : '');
-			r.info2.textContent = 'IPv4：' + (st.ipv4 || '-') + '  |  MAC：' + (st.mac || '-') + '  |  网关：' + (st.gateway_ip || '-');
+			r.info2.textContent = '接口地址：' + (st.ipv4 || '-') + '  |  MAC：' + (st.mac || '-') + '  |  网关：' + (st.gateway_ip || '-');
+			r.info2pub.textContent = '公网出口 IP：' + (st.public_ip || '（等待查询…）') +
+				(st.public_ip_at_ms ? '  (更新于 ' + new Date(st.public_ip_at_ms).toLocaleTimeString() + ')' : '') +
+				(st.auto_renew_count ? '  |  自动重取租约：' + st.auto_renew_count + ' 次' : '');
 			r.info3.textContent = '算法：' + (st.algo || '-') + (st.dynamic_zsm ? ' (动态ZSM v2)' : '') +
 				'  |  在线：' + fmtUptime(st.connected_since_ms) +
 				'  |  保活：' + (st.keep_success_count || 0) + ' 次' +
@@ -208,6 +212,7 @@ return view.extend({
 		} else {
 			r.info1.textContent = r.enabled ? '暂未读取到状态文件（服务可能未启动）' : '该拨号腿未启用';
 			r.info2.textContent = '';
+			r.info2pub.textContent = '';
 			r.info3.textContent = '';
 		}
 

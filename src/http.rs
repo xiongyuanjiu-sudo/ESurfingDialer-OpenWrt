@@ -319,6 +319,37 @@ impl DialerHttpClient {
         Err("redirect loop exceeded".into())
     }
 
+    /// Plain GET for auxiliary (non-CCTP) lookups such as public-IP echo services.
+    /// Uses short timeouts, follows up to `max_redirects` redirects, and does NOT
+    /// touch the CCTP cookie jar or the dialer state.
+    pub fn get_auxiliary_text(&self, raw_url: &str, max_redirects: usize) -> Result<String, String> {
+        let mut current_url =
+            Url::parse(raw_url).map_err(|e| format!("invalid URL '{raw_url}': {e}"))?;
+        let connect_t = Duration::from_secs(3);
+        let io_t = Duration::from_secs(4);
+        for hop in 0..=max_redirects {
+            let headers: Vec<(String, String)> = vec![
+                ("User-Agent".into(), "esurfing-dialer".into()),
+                ("Accept".into(), "*/*".into()),
+                ("Connection".into(), "close".into()),
+            ];
+            let resp = self.send_once_ex("GET", &current_url, &headers, &[], connect_t, io_t, false)?;
+            if (300..400).contains(&resp.status_code) && hop < max_redirects {
+                if let Some(loc) = find_header(&resp.headers, "location").filter(|s| !s.is_empty()) {
+                    current_url = current_url
+                        .join(loc)
+                        .map_err(|e| format!("invalid redirect location '{loc}': {e}"))?;
+                    continue;
+                }
+            }
+            if !(200..300).contains(&resp.status_code) {
+                return Err(format!("unexpected status: {}", resp.status_code));
+            }
+            return String::from_utf8(resp.body).map_err(|e| format!("invalid utf8 body: {e}"));
+        }
+        Err("redirect loop exceeded".into())
+    }
+
     pub fn execute_get_raw(
         &self,
         raw_url: &str,
@@ -407,6 +438,20 @@ impl DialerHttpClient {
         connect_timeout: Duration,
         io_timeout: Duration,
     ) -> Result<RawHttpResponse, String> {
+        self.send_once_ex(method, url, headers, body, connect_timeout, io_timeout, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_once_ex(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: &[u8],
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        with_cookies: bool,
+    ) -> Result<RawHttpResponse, String> {
         let scheme = url.scheme();
         let is_https = match scheme {
             "http" => false,
@@ -441,8 +486,10 @@ impl DialerHttpClient {
         for (k, v) in headers {
             let _ = write!(req, "{k}: {v}\r\n");
         }
-        if let Some(cookie_hdr) = self.build_cookie_header() {
-            let _ = write!(req, "Cookie: {cookie_hdr}\r\n");
+        if with_cookies {
+            if let Some(cookie_hdr) = self.build_cookie_header() {
+                let _ = write!(req, "Cookie: {cookie_hdr}\r\n");
+            }
         }
         if !body.is_empty() || method == "POST" {
             let _ = write!(req, "Content-Length: {}\r\n", body.len());

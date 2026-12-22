@@ -91,13 +91,15 @@ fn logical_interface_for_device(device: &str) -> Result<String, String> {
         .ok_or_else(|| format!("未找到绑定设备 {device} 对应的 DHCP 逻辑接口（请确认该腿使用 netifd DHCP）"))
 }
 
-/// Perform the release + re-discover for one leg. Returns the user-facing
-/// outcome, or an error string. Blocks until a new lease is obtained or the
-/// timeout elapses.
-pub fn change_ip_for_leg(leg: &str) -> Result<IpRenewOutcome, String> {
+/// Trigger the DHCP release + re-discover for one leg without waiting for the
+/// result. Returns the netifd logical interface that was bounced. Respects the
+/// shared 30s cooldown file (`/tmp/run/esurfing-dialer-<leg>.iprenew`), so the
+/// daemon's automatic renewal and the manual `change-ip` CLI never hammer
+/// netifd back-to-back. `iface` is either a netdev (`eth1`, `mv1`) or a logical
+/// interface name (`wan`).
+pub fn trigger_lease_renew(leg: &str, iface: &str) -> Result<String, String> {
     let leg = sanitize_leg(leg);
-    let cfg = LegConfig::load_uci(&leg).map_err(|e| format!("读取腿 {leg} 配置失败: {e}"))?;
-    let iface = cfg.iface.trim().to_string();
+    let iface = iface.trim().to_string();
     if iface.is_empty() {
         return Err(format!("腿 {leg} 未配置绑定接口"));
     }
@@ -112,14 +114,26 @@ pub fn change_ip_for_leg(leg: &str) -> Result<IpRenewOutcome, String> {
 
     let logical = logical_interface_for_device(&iface)?;
 
-    let before = query_interface(&iface);
-    let old_ip = before.ipv4.clone().unwrap_or_default();
-
     run_cmd("/sbin/ifdown", &[&logical])
         .map_err(|e| format!("释放 DHCP 租约失败（ifdown {logical}）: {e}"))?;
     run_cmd("/sbin/ifup", &[&logical])
         .map_err(|e| format!("重新获取 DHCP 租约失败（ifup {logical}）: {e}"))?;
     write_last_renew(&leg, now);
+    Ok(logical)
+}
+
+/// Perform the release + re-discover for one leg. Returns the user-facing
+/// outcome, or an error string. Blocks until a new lease is obtained or the
+/// timeout elapses.
+pub fn change_ip_for_leg(leg: &str) -> Result<IpRenewOutcome, String> {
+    let leg = sanitize_leg(leg);
+    let cfg = LegConfig::load_uci(&leg).map_err(|e| format!("读取腿 {leg} 配置失败: {e}"))?;
+    let iface = cfg.iface.trim().to_string();
+    if iface.is_empty() {
+        return Err(format!("腿 {leg} 未配置绑定接口"));
+    }
+    let old_ip = query_interface(&iface).ipv4.unwrap_or_default();
+    trigger_lease_renew(&leg, &iface)?;
 
     let deadline = Instant::now() + RENEW_POLL_TIMEOUT;
     let mut new_ip = String::new();

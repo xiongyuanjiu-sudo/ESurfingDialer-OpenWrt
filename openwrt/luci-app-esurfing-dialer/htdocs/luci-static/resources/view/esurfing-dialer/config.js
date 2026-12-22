@@ -69,6 +69,15 @@ return view.extend({
 		o.description = '15–480 秒自定义；0 表示跟随服务端下发的 keep-retry。修改后热生效，无需重新认证。' +
 			'注意：设置值大于服务端要求的间隔时，服务端可能判定超时并踢下线。';
 
+		o = s.option(form.Flag, 'auto_renew_lease', '陈旧租约自动重取（自愈）');
+		o.default = '1';
+		o.rmempty = false;
+		o.description = '默认开启：同一条腿连续 2 次探测到链路层不可达（网关 ARP 失效，疑似 DHCP 租约陈旧）时，自动对该腿 DHCP 接口执行一次 ifdown/ifup 重新获取租约；冷却 5–30 分钟递进，链路恢复后清零。热生效（SIGHUP），无需重启。';
+
+		o = s.option(form.Value, 'public_ip_url', '公网出口 IP 查询地址（可选）');
+		o.placeholder = '留空使用内置 HTTP 回显服务（ip.3322.net / ip.sb）';
+		o.description = '状态页「公网出口 IP」每分钟通过该地址查询一次（绑定本腿接口/fwmark）。留空使用内置列表。';
+
 		o = s.option(form.Flag, 'kick_probe', '启用 204 踢下线探测');
 		o.default = '0';
 		o.rmempty = false;

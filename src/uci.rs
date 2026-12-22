@@ -32,6 +32,13 @@ pub struct LegConfig {
     pub kick_probe: bool,
     /// Custom KEEP heartbeat interval in seconds (15..=480). `0` = follow the server-provided `keep-retry`.
     pub keep_interval: u32,
+    /// When true (default), a stale DHCP lease detected as repeated link-unreachable
+    /// probes triggers one automatic `ifdown`+`ifup` of the leg's logical interface.
+    pub auto_renew_lease: bool,
+    /// Optional override for the public egress-IP echo endpoint queried by the
+    /// daemon and `esurfing-dialer public-ip`. Empty = built-in HTTP echo list
+    /// (`ip.3322.net`, `members.3322.org`, `ip.sb`).
+    pub public_ip_url: String,
     #[serde(default)]
     pub log_level: Option<String>,
     pub debug: bool,
@@ -59,6 +66,8 @@ impl Default for LegConfig {
             reauth_on_ip_change: true,
             kick_probe: false,
             keep_interval: 0,
+            auto_renew_lease: true,
+            public_ip_url: String::new(),
             log_level: None,
             debug: false,
             persist_session: false,
@@ -211,6 +220,12 @@ impl LegConfig {
         }
         if let Some(v) = uci_get(leg, "keep_interval") {
             cfg.keep_interval = v.trim().parse::<u32>().map(normalize_keep_interval).unwrap_or(0);
+        }
+        if let Some(v) = uci_get(leg, "auto_renew_lease") {
+            cfg.auto_renew_lease = parse_bool(&v);
+        }
+        if let Some(v) = uci_get(leg, "public_ip_url") {
+            cfg.public_ip_url = v.trim().to_string();
         }
         if let Some(v) = uci_get(leg, "debug") {
             cfg.debug = parse_bool(&v);

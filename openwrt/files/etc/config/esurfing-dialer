@@ -19,6 +19,10 @@ config leg 'wan'
 	option kick_probe '0'
 	# KEEP heartbeat interval in seconds (15-480). 0 = follow the server-provided keep-retry. Applied live (no re-auth).
 	option keep_interval '0'
+	# Auto stale-lease self-heal: after 2 consecutive hard link-unreachable probes, run ifdown+ifup once.
+	option auto_renew_lease '1'
+	# Optional override for the public egress-IP echo endpoint (default: built-in HTTP echo list).
+	option public_ip_url ''
 	option persist_session '0'
 	option debug '0'
 
