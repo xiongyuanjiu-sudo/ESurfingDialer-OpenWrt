@@ -1,0 +1,12 @@
+#!/bin/sh
+# Trigger the WireGuard control-plane agent when either campus leg changes
+# address, so endpoint updates reach the admin server without waiting for cron.
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ] || exit 0
+case "$INTERFACE" in
+	wan|mv1) ;;
+	*) exit 0 ;;
+esac
+[ -x /usr/sbin/wg-agent ] || exit 0
+( sleep 2; /usr/sbin/wg-agent ) >/dev/null 2>&1 &
+exit 0

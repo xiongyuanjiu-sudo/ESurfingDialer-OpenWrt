@@ -5,3 +5,5 @@ Cargo.lock
 *.tmp
 .DS_Store
 Thumbs.db
+/wireguard/router/ipk/dist
+!/wireguard/server/Cargo.lock

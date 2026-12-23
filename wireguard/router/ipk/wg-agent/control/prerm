@@ -1,0 +1,14 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+
+# Drop only our cron line; other entries in /etc/crontabs/root are preserved.
+CRON_LINE='*/1 * * * * /usr/sbin/wg-agent >/dev/null 2>&1'
+CRONTAB=/etc/crontabs/root
+if [ -f "$CRONTAB" ] && grep -qsF "$CRON_LINE" "$CRONTAB"; then
+	tmp=$(mktemp "$CRONTAB.XXXXXX") || exit 0
+	grep -vF "$CRON_LINE" "$CRONTAB" > "$tmp" || true
+	cat "$tmp" > "$CRONTAB"
+	rm -f "$tmp"
+	[ -x /etc/init.d/cron ] && /etc/init.d/cron restart >/dev/null 2>&1 || true
+fi
+exit 0

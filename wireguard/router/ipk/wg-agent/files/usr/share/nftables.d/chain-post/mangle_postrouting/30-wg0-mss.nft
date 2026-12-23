@@ -1,0 +1,11 @@
+# WireGuard 隧道内转发流量的 TCP MSS 钳制（2026-12-23）
+#
+# 背景：fw4 的 wan zone mtu_fix 在 mangle_postrouting 里对出 eth1/mv1 的 SYN
+# 执行 `tcp option maxseg size set rt mtu`，对经 wg0 转发的流量会按外层接口
+# MTU 1500 把手机 SYN 的 MSS 从 1380 改写成 1460，服务器回包 1500 字节塞不进
+# MTU 1420 的 wg0，造成"小请求正常、大响应卡死"的 PMTU 黑洞。
+#
+# 放置：/usr/share/nftables.d/chain-post/mangle_postrouting/30-wg0-mss.nft
+# （fw4 自动 include 到 fw4 表的 mangle_postrouting 链末尾，位于 zone mssfix
+#  规则之后，从而把被改写过的 MSS 再钳回 1380 = 隧道 MTU 1420 - 40。）
+iifname "wg0" meta nfproto ipv4 tcp flags & (fin | syn | rst) == syn tcp option maxseg size gt 1380 tcp option maxseg size set 1380 counter comment "!wg: clamp wg0-forwarded TCP MSS to 1380 (tunnel MTU 1420)"

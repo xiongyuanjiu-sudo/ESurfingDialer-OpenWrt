@@ -1,0 +1,21 @@
+#!/bin/sh
+[ -n "${IPKG_INSTROOT}" ] && exit 0
+
+chmod 755 /usr/sbin/wg-agent /etc/hotplug.d/iface/99-wg-agent 2>/dev/null || true
+chmod 644 /usr/share/nftables.d/chain-post/mangle_postrouting/30-wg0-mss.nft 2>/dev/null || true
+
+# One cron line, appended without touching the rest of the root crontab.
+CRON_LINE='*/1 * * * * /usr/sbin/wg-agent >/dev/null 2>&1'
+CRONTAB=/etc/crontabs/root
+mkdir -p /etc/crontabs
+if [ ! -f "$CRONTAB" ] || ! grep -qsF "$CRON_LINE" "$CRONTAB"; then
+	printf '%s\n' "$CRON_LINE" >> "$CRONTAB"
+	chmod 644 "$CRONTAB"
+	[ -x /etc/init.d/cron ] && /etc/init.d/cron restart >/dev/null 2>&1 || true
+fi
+
+# Apply the MSS clamp rule; skip if fw4 rejects the ruleset so live rules stay intact.
+if command -v fw4 >/dev/null 2>&1 && fw4 check >/dev/null 2>&1; then
+	[ -x /etc/init.d/firewall ] && /etc/init.d/firewall reload >/dev/null 2>&1 || true
+fi
+exit 0

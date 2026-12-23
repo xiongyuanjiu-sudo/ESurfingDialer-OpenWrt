@@ -1,0 +1,204 @@
+#!/bin/sh
+# wg-agent — router-side data plane for the WireGuard control plane.
+#
+# One run = one SSH exchange with wg-admin (restricted account wgsync):
+#   stdin  : current report (endpoint, peers on wg0, handshake stats)
+#   stdout : desired peer list from the server
+# Then diff and apply to the live wg0 + UCI. Idempotent; safe to run every
+# minute from cron. Never prints keys or tokens.
+#
+# Usage: wg-agent
+
+DIST_DIR=/etc/wireguard/dist
+WG_IF=wg0
+WG_PORT=51820
+SSH_KEY=$DIST_DIR/id_dropbear
+SSH_HOME=$DIST_DIR/home
+# Server side defaults can be overridden per device in /etc/config/wg-agent:
+#   uci set wg-agent.main.host=<host>; uci set wg-agent.main.user=<user>; uci commit wg-agent
+REMOTE_HOST=$(uci -q get wg-agent.main.host 2>/dev/null)
+REMOTE_USER=$(uci -q get wg-agent.main.user 2>/dev/null)
+[ -n "$REMOTE_HOST" ] || REMOTE_HOST=wg.example.com
+[ -n "$REMOTE_USER" ] || REMOTE_USER=wgsync
+LOCK=/var/lock/wg-agent.lock
+APPLIED=$DIST_DIR/applied_synth
+TAG=wg-agent
+
+log() { logger -t "$TAG" "$*"; }
+
+mkdir -p /var/lock
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+
+[ -s "$SSH_KEY" ] || { log "missing ssh key $SSH_KEY"; exit 1; }
+
+TMP=$(mktemp -d /tmp/wg-agent.XXXXXX) || exit 1
+trap 'rm -rf "$TMP"' EXIT
+REPORT=$TMP/report
+REPLY=$TMP/reply
+ERR=$TMP/err
+
+ip_of() {
+	ubus call "network.interface.$1" status 2>/dev/null | \
+		jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null
+}
+
+WAN_IP=$(ip_of wan)
+MV1_IP=$(ip_of mv1)
+if [ -n "$WAN_IP" ]; then
+	ENDPOINT="$WAN_IP:$WG_PORT"
+else
+	ENDPOINT="-"
+fi
+if [ -n "$MV1_IP" ] && [ "$MV1_IP" != "$WAN_IP" ]; then
+	ALT_ENDPOINT="$MV1_IP:$WG_PORT"
+else
+	ALT_ENDPOINT="-"
+fi
+
+# ---- current live state, sorted by pubkey: "pub allowed_ips psk" ----
+LIVE_PEERS=$TMP/live
+wg show "$WG_IF" dump 2>/dev/null | awk -F'\t' 'NR>1 { print $1 " " $4 " " $2 }' | sort > "$LIVE_PEERS"
+
+# The applied synth is reported only when live wg0 still matches what we
+# recorded; otherwise drift is visible as "-" on the admin page.
+REPORTED_SYNTH="-"
+if [ -s "$APPLIED" ]; then
+	REPORTED_SYNTH=$(cat "$APPLIED")
+fi
+
+# ---- build the report ----
+{
+	echo "endpoint $ENDPOINT"
+	echo "alt_endpoint $ALT_ENDPOINT"
+	echo "synth $REPORTED_SYNTH"
+	wg show "$WG_IF" dump 2>/dev/null | awk -F'\t' 'NR>1 { print "peerstat " $1 " " $5 " " $6 " " $7 " " $3 " " $4 }'
+} > "$REPORT"
+
+run_timeout() {
+	local secs="$1" infile="$2"; shift 2
+	( "$@" < "$infile" ) &
+	local pid=$! i=0
+	while kill -0 "$pid" 2>/dev/null; do
+		if [ "$i" -ge "$secs" ]; then
+			kill "$pid" 2>/dev/null
+			wait "$pid" 2>/dev/null
+			return 124
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	wait "$pid"
+}
+
+HOME="$SSH_HOME" run_timeout 45 "$REPORT" ssh -q -T -i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+	-K 10 -l "$REMOTE_USER" "$REMOTE_HOST" sync > "$REPLY" 2> "$ERR"
+RC=$?
+if [ "$RC" != "0" ] || ! grep -q '^end$' "$REPLY" 2>/dev/null; then
+	log "sync failed rc=$RC: $(tr '\n' ' ' < "$ERR" | cut -c1-160)"
+	exit 1
+fi
+
+# ---- parse desired list ----
+SERVER_PUB=$(sed -n 's/^serverpub //p' "$REPLY" | head -1)
+SYNTH=$(sed -n 's/^synth //p' "$REPLY" | head -1)
+WANT=$TMP/want
+sed -n 's/^peer //p' "$REPLY" | while read -r name pub psk addr; do
+	# validate everything before use (name for UCI, key shapes, address)
+	case "$name" in ""|*[!A-Za-z0-9_]*) continue ;; esac
+	[ "${#name}" -le 40 ] || continue
+	case "$addr" in 10.66.0.*/32) ;; *) continue ;; esac
+	[ "${#pub}" -eq 44 ] && [ "${#psk}" -eq 44 ] || continue
+	printf '%s %s %s %s\n' "$name" "$pub" "$psk" "$addr"
+done | sort -k2 > "$WANT"
+
+if [ -z "$SYNTH" ]; then
+	log "server reply missing synth; aborting"
+	exit 1
+fi
+if [ -s "$WANT" ] && [ -z "$SERVER_PUB" ]; then
+	log "server reply missing serverpub; aborting"
+	exit 1
+fi
+
+# Section kinds present before we touch anything: used to refuse writing a
+# peer over an existing non-wireguard interface section (e.g. a key named lan).
+TYPES=$TMP/types
+uci show network 2>/dev/null | sed -n 's/^network\.\([A-Za-z0-9_]*\)=\([a-z0-9_]*\)$/\1 \2/p' > "$TYPES"
+section_type() {
+	awk -v s="$1" '$1==s { print $2; exit }' "$TYPES"
+}
+
+# ---- diff live peers ----
+# wanted as "pub allowed_ips psk" sorted by pubkey, to compare with LIVE_PEERS
+WANT_LIVE=$TMP/want_live
+awk '{ print $2, $4, $3 }' "$WANT" | sort > "$WANT_LIVE"
+
+CHANGED=0
+# remove live peers not wanted
+while read -r pub ips psk; do
+	[ -n "$pub" ] || continue
+	grep -q "^$pub " "$WANT_LIVE" || { wg set "$WG_IF" peer "$pub" remove && CHANGED=1; }
+done < "$LIVE_PEERS"
+# add or update wanted peers (also when PSK/address changed)
+while read -r name pub psk addr; do
+	[ -n "$pub" ] || continue
+	cur=$(awk -v p="$pub" '$1==p { print $2 " " $3 }' "$LIVE_PEERS")
+	if [ "$cur" = "$addr $psk" ]; then
+		continue
+	fi
+	psktmp=$(umask 077; mktemp "$TMP/psk.XXXXXX") || exit 1
+	printf '%s\n' "$psk" > "$psktmp"
+	wg set "$WG_IF" peer "$pub" preshared-key "$psktmp" allowed-ips "$addr" && CHANGED=1
+	rm -f "$psktmp"
+done < "$WANT"
+
+# ---- UCI: keep persistent config in sync with live ---
+UCI_CHANGED=0
+UCI_SKIPPED=""
+for sec in $(awk '$2=="wireguard_wg0" { print $1 }' "$TYPES"); do
+	[ "$sec" = "$WG_IF" ] && continue
+	[ "$(section_type "$sec")" = "wireguard_wg0" ] || continue
+	grep -q "^$sec " "$WANT" || { uci -q delete "network.$sec"; UCI_CHANGED=1; }
+done
+while read -r name pub psk addr; do
+	[ -n "$name" ] || continue
+	# Never overwrite an existing network section of another type (wan, lan, mv*…).
+	# Section kinds are taken from the pre-run snapshot, so dropping an earlier
+	# peer never makes a same-named interface look free.
+	nat=$(section_type "$name")
+	if [ -n "$nat" ] && [ "$nat" != "wireguard_wg0" ]; then
+		UCI_SKIPPED="$UCI_SKIPPED $name"
+		continue
+	fi
+	changed=0
+	[ "$nat" = "wireguard_wg0" ] || changed=1
+	[ "$(uci -q get "network.$name.public_key")" = "$pub" ] || changed=1
+	[ "$(uci -q get "network.$name.preshared_key")" = "$psk" ] || changed=1
+	[ "$(uci -q get "network.$name.allowed_ips")" = "$addr" ] || changed=1
+	[ "$(uci -q get "network.$name.description")" = "$name" ] || changed=1
+	if [ "$changed" = 1 ]; then
+		uci set "network.$name=wireguard_wg0"
+		uci set "network.$name.description=$name"
+		uci set "network.$name.public_key=$pub"
+		uci set "network.$name.preshared_key=$psk"
+		uci set "network.$name.allowed_ips=$addr"
+		UCI_CHANGED=1
+	fi
+done < "$WANT"
+[ -n "$UCI_SKIPPED" ] && log "uci skipped (section name in use):$UCI_SKIPPED"
+[ "$UCI_CHANGED" = 1 ] && uci commit network
+
+# ---- final consistency check: recompute live state and record synth if equal ----
+wg show "$WG_IF" dump 2>/dev/null | awk -F'\t' 'NR>1 { print $1 " " $4 " " $2 }' | sort > "$LIVE_PEERS"
+if cmp -s "$LIVE_PEERS" "$WANT_LIVE"; then
+	printf '%s\n' "$SYNTH" > "$APPLIED"
+else
+	: > "$APPLIED"
+	[ "$CHANGED" = 0 ] && log "live peers still differ from desired after apply"
+fi
+
+if [ "$CHANGED" = 1 ] || [ "$UCI_CHANGED" = 1 ]; then
+	log "applied: live=$(wc -l < "$LIVE_PEERS") peers live_changed=$CHANGED uci_changed=$UCI_CHANGED synth=$(printf '%s' "$SYNTH" | cut -c1-12)"
+fi
+exit 0

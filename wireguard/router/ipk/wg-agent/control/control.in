@@ -1,0 +1,11 @@
+Package: wg-agent
+Version: @VERSION@-1
+Architecture: all
+Depends: wireguard-tools, dropbear, jsonfilter, ubus, uci, busybox, firewall4
+Maintainer: ESurfingDialer
+Section: net
+Priority: optional
+Description: WireGuard control-plane router agent for OpenWrt/ImmortalWrt.
+ Syncs wg0 peers from the wg-admin server over a restricted Dropbear SSH
+ account, triggered by cron and wan/mv1 hotplug; ships the fw4 MSS clamp
+ for traffic forwarded through the tunnel.

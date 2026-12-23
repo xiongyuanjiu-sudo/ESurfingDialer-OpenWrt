@@ -1,0 +1,1 @@
+/usr/share/nftables.d/chain-post/mangle_postrouting/30-wg0-mss.nft

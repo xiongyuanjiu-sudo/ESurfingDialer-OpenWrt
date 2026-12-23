@@ -1,0 +1,23 @@
+[Unit]
+Description=WireGuard borrower admin (HTTP control plane, 127.0.0.1:49801)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wgadmin
+Group=wgstate
+ExecStart=/usr/local/bin/wg-admin serve /var/lib/wg-dist/state/state.json --addr 127.0.0.1:49801
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/wg-dist/state
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=wg-admin
+
+[Install]
+WantedBy=multi-user.target

@@ -139,8 +139,40 @@ jobs:
           name: dist-${{ matrix.arch }}
           path: ESurfingDialer-OpenWrt/dist/*
 
+  wireguard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain (stable, musl targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+      - name: Run wg-admin unit tests
+        working-directory: wireguard/server
+        run: cargo test --locked
+      - name: Build static musl wg-admin (x86_64 + aarch64)
+        working-directory: wireguard/server
+        run: |
+          mkdir -p dist
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            cargo build --release --locked --target "$target"
+            arch="${target%%-*}"
+            cp "target/$target/release/wg-admin" "dist/wg-admin-${arch}-linux-musl"
+          done
+          file dist/wg-admin-*-linux-musl
+      - name: Build wg-agent .ipk
+        run: |
+          mkdir -p dist
+          bash wireguard/router/ipk/build_ipk.sh 1.0.0 dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wireguard-dist
+          path: |
+            wireguard/server/dist/wg-admin-*-linux-musl
+            dist/wg-agent_*-1_all.ipk
+
   package-luci-and-release:
-    needs: [test-host, build-arch]
+    needs: [test-host, build-arch, wireguard]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

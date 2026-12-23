@@ -1,0 +1,3 @@
+config wg-agent 'main'
+	option host 'wg.example.com'
+	option user 'wgsync'

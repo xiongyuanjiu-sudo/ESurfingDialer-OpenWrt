@@ -97,6 +97,12 @@ logread -e esurfing-dialer              # 查看守护进程日志
 chmod 600 /etc/config/esurfing-dialer
 ```
 
+## 附：WireGuard 借用者管理（[`wireguard/`](wireguard/README.md)）
+
+同一仓库附带一套独立的 WireGuard「借网」控制面，与拨号器无编译依赖：服务端 `wg-admin`（Rust 静态 musl，管理后台 + 令牌兑换页 + 路由器 agent 协议）与路由器侧 `wg-agent` ipk（cron + 热插拔同步 `wg0` peer，附带 fw4 TCP MSS 钳制规则）。
+`nginx/wg-dist.conf`、`systemd/wg-admin.service` 为部署模板。文档中的域名、IP 均为占位符（`wg.example.com`、`192.0.2.x`），不包含任何密钥/账号/密码。
+构建：`cd wireguard/server && cargo test && cargo build --release --target x86_64-unknown-linux-musl`；`cd wireguard/router/ipk && bash build_ipk.sh 1.0.0 dist`。
+
 ## 开源协议
 
 MIT License
