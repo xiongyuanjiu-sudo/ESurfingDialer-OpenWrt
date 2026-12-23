@@ -153,23 +153,21 @@ jobs:
       - name: Build static musl wg-admin (x86_64 + aarch64)
         working-directory: wireguard/server
         run: |
-          mkdir -p dist
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
             cargo build --release --locked --target "$target"
-            arch="${target%%-*}"
-            cp "target/$target/release/wg-admin" "dist/wg-admin-${arch}-linux-musl"
           done
-          file dist/wg-admin-*-linux-musl
-      - name: Build wg-agent .ipk
+          file target/x86_64-unknown-linux-musl/release/wg-admin target/aarch64-unknown-linux-musl/release/wg-admin
+      - name: Collect wireguard release artifacts
         run: |
           mkdir -p dist
+          cp wireguard/server/target/x86_64-unknown-linux-musl/release/wg-admin dist/wg-admin-x86_64-linux-musl
+          cp wireguard/server/target/aarch64-unknown-linux-musl/release/wg-admin dist/wg-admin-aarch64-linux-musl
           bash wireguard/router/ipk/build_ipk.sh 1.0.0 dist
+          ls -lh dist/
       - uses: actions/upload-artifact@v4
         with:
           name: wireguard-dist
-          path: |
-            wireguard/server/dist/wg-admin-*-linux-musl
-            dist/wg-agent_*-1_all.ipk
+          path: dist/*
 
   package-luci-and-release:
     needs: [test-host, build-arch, wireguard]
