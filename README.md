@@ -100,9 +100,26 @@ chmod 600 /etc/config/esurfing-dialer
 
 ## 附：WireGuard 借用者管理（[`wireguard/`](wireguard/README.md)）
 
-同一仓库附带一套独立的 WireGuard「借网」控制面，与拨号器无编译依赖：服务端 `wg-admin`（Rust 静态 musl，管理后台 + 令牌兑换页 + 路由器 agent 协议）与路由器侧 `wg-agent` ipk（cron + 热插拔同步 `wg0` peer，附带 fw4 TCP MSS 钳制规则）。
-`nginx/wg-dist.conf`、`systemd/wg-admin.service` 为部署模板。文档中的域名、IP 均为占位符（`wg.example.com`、`192.0.2.x`），不包含任何密钥/账号/密码。
-构建：`cd wireguard/server && cargo test && cargo build --release --target x86_64-unknown-linux-musl`；`cd wireguard/router/ipk && bash build_ipk.sh 1.0.0 dist`。
+同一仓库附带一套独立的 **WireGuard「借网」系统**（与拨号器无编译依赖，可单独部署）：
+把路由器上的 WireGuard 隧道以「**一次性令牌 + 自助兑换页**」的方式临时借给朋友，支持密钥有效期、每密钥多令牌、令牌撤销、停用/启用、管理员后台与审计。适合「路由器在校园网/内网，想给外面的朋友开临时隧道」的场景。
+
+### 怎么用（三步）
+
+1. **路由器装 `wg-agent` ipk**：`opkg install wg-agent_1.0.0-1_all.ipk`（或运行首启向导 [`esurfing-setup`](setup/README.md) 一次生成 `wg0`、防火墙 `vpn` 区、`Allow-WireGuard` 规则与 agent 配置）。装包后自动注册每分钟 cron + wan/mv1 热插拔，并附带经 `wg0` 转发流量的 TCP MSS 钳制规则（修复大包卡死的 PMTU 黑洞）。
+2. **服务器起 `wg-admin`**：一个静态 musl 单文件（`wg-admin-x86_64/aarch64-linux-musl`），`wg-admin init` 初始化状态，systemd 托管，只监听 `127.0.0.1:49801`，由 nginx 反代 `/download/wg/`（片段模板见 `wireguard/nginx/wg-dist.conf`）。受限 SSH 账号 `wgsync` 的 `authorized_keys` 只放一行强制命令 `wg-admin agent <state.json>`。
+3. **发链接**：管理员登录 `/download/wg/admin/`（密码 + CSRF + 会话 Cookie）→ 创建密钥（自动分配 `10.66.0.x/32`、生成 key/PSK）→ 页面只显示一次令牌；把 `/download/wg/c/<token>` 发给借用者。对方在兑换页/专属链接上按设备提示（手机扫码，桌面「导入隧道 → 从文件导入」）自动下载 `.conf` 并导入 WireGuard 客户端即可。
+
+到期/停用/删除后：兑换页返回 410，路由器在下一个同步周期（≤1 分钟）把该 peer 从 `wg0` 和 UCI 移除。
+
+### 怎么实现的（一句话版）
+
+- **控制面 `wg-admin`（服务器）**：单个 `state.json`（flock + 原子写）保存全部借用者私钥/PSK、令牌哈希（明文不落盘）、会话、审计；HTTP 管理后台 + 兑换页 + 二维码 + 自动下载 + 公开 `status.json`。
+- **数据面 `wg-agent`（路由器）**：每分钟通过受限 Dropbear SSH（固定 host key，45s 超时）上报当前端点与 `wg show wg0 dump`，服务器回「期望 peer 列表 + 指纹 synth」，agent 校验后 diff 应用到 live `wg0` 与 UCI（`config wireguard_wg0 '<name>'`，重启持久），再回读校验一致才记录 `applied_synth`——后台据此显示「已一致 / 等待同步」。**借用者私钥/令牌从不存在于路由器**。
+- **网络**：`wg0` 10.66.0.1/24（UDP 51820，MTU 1420），防火墙 `vpn` 区（input/output ACCEPT、forward REJECT）+ `vpn→wan` 转发 + `Allow-WireGuard` 规则（可限源网段）；借用者之间互不互通。
+
+目录：`wireguard/server/`（Rust 控制面，`cargo test` 10 项）、`wireguard/router/ipk/`（`wg-agent` ipk 源码树，pure tar 打包）、`wireguard/systemd/`、`wireguard/nginx/`、`setup/`（首启向导 ipk）。
+CI 的 `wireguard` 任务会自动构建 `wg-admin` x86_64/aarch64 musl 二进制、`wg-agent_1.0.0-1_all.ipk`、`esurfing-setup_1.0.0-1_all.ipk` 并入 Release 产物与 `SHA256SUMS.txt`。
+文档中的域名、IP 均为占位符（`wg.example.com`、`192.0.2.x`），不包含任何密钥/账号/密码。详见 [`wireguard/README.md`](wireguard/README.md)、[`setup/README.md`](setup/README.md)。
 
 ## 开源协议
 
