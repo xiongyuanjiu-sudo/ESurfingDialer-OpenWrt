@@ -1,0 +1,657 @@
+#!/bin/sh
+# esurfing-setup — ESurfingDialer / WireGuard first-login interactive wizard.
+#
+# Generates UCI for esurfing-dialer (1 or 2 legs), optional macvlan + mwan3 +
+# firewall dual-leg wiring, and optional WireGuard borrower setup (wg0, vpn
+# zone, Allow-WireGuard rule, wg-agent host, router SSH key).
+# Safe: backs up existing configs, idempotent, never echoes secrets,
+# --dry-run writes a preview into /tmp/esurfing-setup-preview only.
+
+set -u
+set -f
+
+CFG_DIR="${ESURFING_SETUP_CFG:-/etc/config}"
+DIST_DIR="${ESURFING_SETUP_WG_DIST:-/etc/wireguard/dist}"
+BACKUP_ROOT="${ESURFING_SETUP_BACKUP_ROOT:-/root}"
+DRY_RUN=0
+PREVIEW=/tmp/esurfing-setup-preview
+INPUT_EOF=0
+ANS=""
+
+usage() {
+	cat <<'EOF'
+用法: esurfing-setup [--dry-run] [--help]
+
+交互式首启向导：
+  1) 生成 /etc/config/esurfing-dialer 拨号腿（1 条或 2 条）
+  2) 双腿时生成 macvlan + mwan3 + 防火墙 wan 区配置
+  3) 可选：生成 WireGuard 借网（network.wg0 / vpn 区 / Allow-WireGuard /
+     wg-agent host / 路由器 SSH 密钥），并打印服务器端配置指引
+
+  --dry-run   只把结果写到 /tmp/esurfing-setup-preview 供查看，不改系统、不重启服务
+  --help      显示本帮助
+
+修改前会把原 /etc/config/{network,firewall,mwan3,esurfing-dialer,wg-agent}
+备份到 /root/esurfing-setup-backup-<时间>/（700，含明文凭据，勿外传）。
+EOF
+}
+
+case "${1:-}" in
+	--dry-run) DRY_RUN=1 ;;
+	--help|-h) usage; exit 0 ;;
+	"") ;;
+	*) printf '未知参数: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+esac
+
+die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+[ "$(id -u)" = "0" ] || die "请用 root 运行"
+[ -d "$CFG_DIR" ] || die "找不到 $CFG_DIR"
+command -v uci >/dev/null 2>&1 || die "找不到 uci 命令（不是 OpenWrt/ImmortalWrt？）"
+
+ANS=$(mktemp -d /tmp/esurfing-setup.XXXXXX) || die "无法创建临时目录"
+chmod 700 "$ANS"
+trap 'rm -rf "$ANS"' EXIT INT TERM
+
+uci_() { uci -c "$CFG_DIR" "$@"; }
+
+# ---- answers are kept in files (no eval, arbitrary characters stay intact) ----
+ans_set() { printf '%s' "$2" > "$ANS/$1"; }
+ans_get() { cat "$ANS/$1" 2>/dev/null; }
+
+# ---- stdin helpers (record EOF so a half-finished pipe never writes config) ----
+ask() { # key prompt default
+	local __v
+	printf '%s' "$2" >&2
+	if ! IFS= read -r __v; then INPUT_EOF=1; __v=""; fi
+	__v=$(printf '%s' "$__v" | tr -d '\r')
+	[ -n "$__v" ] || __v="$3"
+	ans_set "$1" "$__v"
+}
+
+ask_secret() { # key prompt  (never echoed)
+	local __v
+	printf '%s' "$2" >&2
+	if ! IFS= read -rs __v 2>/dev/null; then
+		IFS= read -r __v || { INPUT_EOF=1; __v=""; }
+	fi
+	printf '\n' >&2
+	__v=$(printf '%s' "$__v" | tr -d '\r')
+	ans_set "$1" "$__v"
+}
+
+ask_line() { # key prompt  (may contain spaces; empty allowed)
+	local __v
+	printf '%s' "$2" >&2
+	if ! IFS= read -r __v; then INPUT_EOF=1; __v=""; fi
+	__v=$(printf '%s' "$__v" | tr -d '\r')
+	ans_set "$1" "$__v"
+}
+
+confirm() { # prompt default -> 0 yes
+	local __a __d="$2"
+	printf '%s' "$1" >&2
+	if ! IFS= read -r __a; then INPUT_EOF=1; __a=""; fi
+	__a=$(printf '%s' "$__a" | tr -d '\r' | tr 'A-Z' 'a-z')
+	[ -n "$__a" ] || __a="$__d"
+	case "$__a" in
+		y|yes|是|1) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# ---- UCI helpers ----
+CHANGED_LIST=""
+mark() {
+	case " $CHANGED_LIST " in
+		*" $1 "*) ;;
+		*) CHANGED_LIST="$CHANGED_LIST $1" ;;
+	esac
+}
+touched() {
+	case " $CHANGED_LIST " in
+		*" $1 "*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+set_opt() { # cfg.sec.opt value
+	local cur
+	cur=$(uci_ -q get "$1" 2>/dev/null)
+	[ "$cur" = "$2" ] && return 0
+	uci_ set "$1=$2" || die "uci set 失败: $1"
+	local cfg="${1%%.*}"
+	mark "$cfg"
+}
+
+set_default() { # cfg.sec.opt value (only if unset/empty)
+	local cur
+	cur=$(uci_ -q get "$1" 2>/dev/null)
+	[ -n "$cur" ] && return 0
+	set_opt "$1" "$2"
+}
+
+del_opt() { # cfg.sec.opt
+	uci_ -q get "$1" >/dev/null 2>&1 || return 0
+	uci_ -q delete "$1" 2>/dev/null || true
+	mark "${1%%.*}"
+}
+
+ensure_section() { # cfg name type
+	local cur
+	cur=$(uci_ -q get "$1.$2" 2>/dev/null)
+	if [ -z "$cur" ]; then
+		uci_ set "$1.$2=$3" || die "无法创建 $1.$2=$3"
+		mark "$1"
+	elif [ "$cur" != "$3" ]; then
+		die "$1.$2 已存在且类型为 $cur（期望 $3），为免覆盖已中止"
+	fi
+}
+
+add_list_once() { # cfg sec opt value
+	local cur
+	cur=$(uci_ -q get "$1.$2.$3" 2>/dev/null)
+	case " $cur " in
+		*" $4 "*) return 0 ;;
+	esac
+	uci_ add_list "$1.$2.$3=$4" || die "uci add_list 失败: $1.$2.$3"
+	mark "$1"
+}
+
+find_named() { # cfg type option value -> section id
+	local sec
+	for sec in $(uci_ show "$1" 2>/dev/null | sed -n "s/^$1\.\([^.]*\)=$2\$/\1/p"); do
+		if [ "$(uci_ -q get "$1.$sec.$3" 2>/dev/null)" = "$4" ]; then
+			printf '%s\n' "$sec"
+			return 0
+		fi
+	done
+	return 1
+}
+
+find_forwarding() { # src dest -> section id
+	local sec
+	for sec in $(uci_ show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.]*\)=forwarding$/\1/p'); do
+		if [ "$(uci_ -q get "firewall.$sec.src" 2>/dev/null)" = "$1" ] && \
+		   [ "$(uci_ -q get "firewall.$sec.dest" 2>/dev/null)" = "$2" ]; then
+			printf '%s\n' "$sec"
+			return 0
+		fi
+	done
+	return 1
+}
+
+gen_mac() {
+	local raw
+	raw=$(tr -d '-' < /proc/sys/kernel/random/uuid 2>/dev/null | cut -c1-10)
+	[ "${#raw}" = 10 ] || raw=$(hexdump -n 5 -v -e '5/1 "%02x"' /dev/urandom 2>/dev/null | tr -d ' \n')
+	[ "${#raw}" = 10 ] || raw="a1b2c3d4e5"
+	# "02" = locally administered unicast, avoids clashing with the physical NIC MAC
+	printf '%s' "02$raw" | sed 's/\(..\)/\1:/g; s/:$//'
+}
+
+say "== ESurfingDialer / WireGuard 首启配置向导 =="
+say ""
+say "注意：H3C 网页 Portal 自动登录仅适配五邑大学；其他学校请保持关闭。"
+say "      向导修改前会备份配置；--dry-run 只写预览不改系统。"
+say ""
+
+# ---------------------------------------------------------------------------
+# Phase A: collect all answers (no config is touched yet)
+# ---------------------------------------------------------------------------
+
+# ---- 1. dialer legs ----
+say "-- 1/3 拨号腿（esurfing-dialer） --"
+ask LEGS "启用几条拨号腿？1=单腿，2=双腿 mwan3 均衡 [默认 1]: " 1
+LEGS=$(ans_get LEGS)
+case "$LEGS" in 1|2) ;; *) die "只能选 1 或 2" ;; esac
+
+DEF_PHYS=$(uci_ -q get network.wan.device 2>/dev/null)
+case "$DEF_PHYS" in ""|*" "*) DEF_PHYS=eth1 ;; esac
+ask PHYS "物理 WAN 口设备名 [默认 $DEF_PHYS]: " "$DEF_PHYS"
+PHYS=$(ans_get PHYS)
+case "$PHYS" in *[!A-Za-z0-9_.-]*) die "设备名非法: $PHYS" ;; esac
+if [ ! -e "/sys/class/net/$PHYS" ]; then
+	say "提示：当前系统里没有看到网络设备 $PHYS（仍会把答案写入配置）。"
+fi
+
+collect_leg() { # leg label
+	local leg="$1" label="$2" user pass ppauto ppurl pun ppw
+	say ""
+	say "  --- [$leg] 拨号腿（$label）---"
+	while :; do
+		ask "leg.$leg.user" "  天翼账号: " ""
+		user=$(ans_get "leg.$leg.user")
+		[ -n "$user" ] && break
+		[ "$INPUT_EOF" = 1 ] && break
+		say "  账号不能为空"
+	done
+	while :; do
+		ask_secret "leg.$leg.password" "  天翼密码（输入不回显）: "
+		pass=$(ans_get "leg.$leg.password")
+		[ -n "$pass" ] && break
+		[ "$INPUT_EOF" = 1 ] && break
+		say "  密码不能为空"
+	done
+	if confirm "  启用 H3C 网页 Portal 自动登录？（仅五邑大学适配）[y/N]: " n; then
+		ppauto=1
+		ask "leg.$leg.portal_url" "    Portal 地址 [默认 http://172.17.18.2:9092/portal/]: " "http://172.17.18.2:9092/portal/"
+		ask "leg.$leg.portal_user" "    Portal 账号（留空同天翼账号）: " ""
+		ask_secret "leg.$leg.portal_password" "    Portal 密码（留空同天翼密码，输入不回显）: "
+	else
+		ppauto=0
+	fi
+	ans_set "leg.$leg.portal_auto_login" "$ppauto"
+}
+
+collect_leg wan "物理口 $PHYS"
+if [ "$LEGS" = 2 ]; then
+	collect_leg mv1 "macvlan on $PHYS，fwmark 0x200"
+fi
+
+# ---- 3. wireguard ----
+say ""
+say "-- 3/3 WireGuard 借网（可选） --"
+WG_ENABLED=0
+if confirm "启用 WireGuard 借网（wg0 + wg-agent 控制面）？[y/N]: " n; then
+	WG_ENABLED=1
+	if ! command -v wg >/dev/null 2>&1; then
+		say "未找到 wg 命令：请先执行 opkg install wireguard-tools kmod-wireguard，"
+		say "装好后重跑本向导，或按 wireguard/README.md 手动配置。"
+		WG_ENABLED=0
+	fi
+fi
+
+GEN_KEY=0
+HK_LINE=""
+AGENT_HOST=""
+AGENT_USER=""
+SRC_CIDR=""
+if [ "$WG_ENABLED" = 1 ]; then
+	ask SRC_CIDR "  允许访问 WireGuard 的源网段 CIDR（留空=任意来源，建议填校园网段如 100.2.0.0/16）: " ""
+	SRC_CIDR=$(ans_get SRC_CIDR)
+	ask AGENT_HOST "  控制面服务器地址（如 wg.example.com；留空稍后再配）: " ""
+	AGENT_HOST=$(ans_get AGENT_HOST)
+	if [ -n "$AGENT_HOST" ]; then
+		DEF_AGENT_USER=$(uci_ -q get wg-agent.main.user 2>/dev/null)
+		[ -n "$DEF_AGENT_USER" ] || DEF_AGENT_USER=wgsync
+		ask AGENT_USER "  服务器受限 SSH 账号 [默认 $DEF_AGENT_USER]: " "$DEF_AGENT_USER"
+		AGENT_USER=$(ans_get AGENT_USER)
+		if [ ! -s "$DIST_DIR/id_dropbear" ]; then
+			if confirm "  生成路由器→服务器 SSH 密钥（$DIST_DIR/id_dropbear）？[Y/n]: " y; then
+				GEN_KEY=1
+			fi
+		else
+			say "  已存在 $DIST_DIR/id_dropbear，沿用现有密钥。"
+		fi
+		say "  粘贴服务器 /etc/ssh/ssh_host_ed25519_key.pub 的内容（留空跳过，稍后可手动写入 known_hosts）："
+		ask_line HK_LINE "  服务器 ed25519 公钥: "
+		HK_LINE=$(ans_get HK_LINE)
+	fi
+fi
+
+[ "$INPUT_EOF" = 1 ] && die "输入不完整（EOF），未做任何修改"
+
+# ---------------------------------------------------------------------------
+# Phase B: write configs
+# ---------------------------------------------------------------------------
+if [ "$DRY_RUN" = 1 ]; then
+	rm -rf "$PREVIEW"
+	mkdir -p "$PREVIEW" && chmod 700 "$PREVIEW"
+	for f in network firewall mwan3 esurfing-dialer wg-agent; do
+		if [ -f "$CFG_DIR/$f" ]; then
+			cp "$CFG_DIR/$f" "$PREVIEW/$f"
+		else
+			: > "$PREVIEW/$f"
+		fi
+		chmod 600 "$PREVIEW/$f"
+	done
+	CFG_DIR="$PREVIEW"
+	DIST_DIR="$PREVIEW/wireguard-dist"
+	say ""
+	say "（演练模式：只写入 $PREVIEW，不改系统配置、不重启服务）"
+else
+	BACKUP_DIR="$BACKUP_ROOT/esurfing-setup-backup-$(date +%Y%m%d-%H%M%S)"
+	mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
+	for f in network firewall mwan3 esurfing-dialer wg-agent; do
+		if [ -f "$CFG_DIR/$f" ]; then
+			cp -p "$CFG_DIR/$f" "$BACKUP_DIR/$f" && chmod 600 "$BACKUP_DIR/$f"
+		fi
+	done
+	say "原配置已备份到 $BACKUP_DIR"
+fi
+
+# uci needs the config file to exist before editing it
+for f in esurfing-dialer network firewall mwan3 wg-agent; do
+	[ -f "$CFG_DIR/$f" ] || { : > "$CFG_DIR/$f"; chmod 600 "$CFG_DIR/$f"; }
+done
+
+# ---- dialer legs ----
+write_leg() { # leg iface mark
+	local leg="$1" iface="$2" mark="$3"
+	local user pass ppauto ppurl ppu ppw
+	user=$(ans_get "leg.$leg.user")
+	pass=$(ans_get "leg.$leg.password")
+	ppauto=$(ans_get "leg.$leg.portal_auto_login")
+	ppurl=$(ans_get "leg.$leg.portal_url")
+	ppu=$(ans_get "leg.$leg.portal_user")
+	ppw=$(ans_get "leg.$leg.portal_password")
+
+	ensure_section esurfing-dialer "$leg" leg
+	set_opt "esurfing-dialer.$leg.enabled" 1
+	set_opt "esurfing-dialer.$leg.iface" "$iface"
+	if [ -n "$mark" ]; then
+		set_opt "esurfing-dialer.$leg.fwmark" "$mark"
+	else
+		del_opt "esurfing-dialer.$leg.fwmark"
+	fi
+	set_opt "esurfing-dialer.$leg.user" "$user"
+	set_opt "esurfing-dialer.$leg.password" "$pass"
+	set_opt "esurfing-dialer.$leg.portal_auto_login" "$ppauto"
+	if [ "$ppauto" = 1 ]; then
+		set_opt "esurfing-dialer.$leg.portal_url" "$ppurl"
+		set_opt "esurfing-dialer.$leg.portal_user" "$ppu"
+		set_opt "esurfing-dialer.$leg.portal_password" "$ppw"
+	else
+		del_opt "esurfing-dialer.$leg.portal_user"
+		del_opt "esurfing-dialer.$leg.portal_password"
+	fi
+	set_default "esurfing-dialer.$leg.captive_url" "http://connect.rom.miui.com/generate_204"
+	set_default "esurfing-dialer.$leg.reauth_on_ip_change" 1
+	set_default "esurfing-dialer.$leg.kick_probe" 0
+	set_default "esurfing-dialer.$leg.keep_interval" 0
+	set_default "esurfing-dialer.$leg.auto_renew_lease" 1
+	set_default "esurfing-dialer.$leg.debug" 0
+}
+
+if [ "$LEGS" = 2 ]; then
+	write_leg wan "$PHYS" 0x100
+	write_leg mv1 mv1 0x200
+else
+	write_leg wan "$PHYS" ""
+fi
+
+# ---- dual-leg network / mwan3 / firewall ----
+if [ "$LEGS" = 2 ]; then
+	# network: wan (physical) + mv1_dev (macvlan) + mv1 (dhcp)
+	ensure_section network wan interface
+	set_default network.wan.device "$PHYS"
+	set_default network.wan.proto dhcp
+
+	if [ -z "$(uci_ -q get network.mv1_dev 2>/dev/null)" ]; then
+		ensure_section network mv1_dev device
+		set_opt network.mv1_dev.name mv1
+		set_opt network.mv1_dev.type macvlan
+		set_opt network.mv1_dev.ifname "$PHYS"
+		set_opt network.mv1_dev.macaddr "$(gen_mac)"
+	else
+		[ -n "$(uci_ -q get network.mv1_dev.macaddr 2>/dev/null)" ] || set_opt network.mv1_dev.macaddr "$(gen_mac)"
+	fi
+	if [ -z "$(uci_ -q get network.mv1 2>/dev/null)" ]; then
+		ensure_section network mv1 interface
+		set_opt network.mv1.device mv1
+		set_opt network.mv1.proto dhcp
+		set_opt network.mv1.metric 20
+		set_opt network.mv1.delegate 0
+		set_opt network.mv1.peerdns 0
+		set_opt network.mv1.auto 1
+	else
+		say "已存在 network.mv1 段，保留现有设置（请确认它是 mv1 设备的 DHCP 接口）"
+	fi
+
+	# mwan3 (only if installed / config present)
+	if [ -s "$CFG_DIR/mwan3" ]; then
+		ensure_section mwan3 globals globals
+		set_default mwan3.globals.mmx_mask 0x3F00
+		for leg in wan mv1; do
+			ensure_section mwan3 "$leg" interface
+			set_opt "mwan3.$leg.enabled" 1
+			if [ -z "$(uci_ -q get "mwan3.$leg.track_ip" 2>/dev/null)" ]; then
+				uci_ add_list "mwan3.$leg.track_ip=223.5.5.5"
+				uci_ add_list "mwan3.$leg.track_ip=119.29.29.29"
+				mark mwan3
+			fi
+			set_default "mwan3.$leg.reliability" 1
+			set_default "mwan3.$leg.count" 1
+			set_default "mwan3.$leg.timeout" 4
+			set_default "mwan3.$leg.interval" 10
+			set_default "mwan3.$leg.failure_interval" 5
+			set_default "mwan3.$leg.recovery_interval" 5
+			set_default "mwan3.$leg.down" 3
+			set_default "mwan3.$leg.up" 3
+		done
+		for leg in wan mv1; do
+			ensure_section mwan3 "${leg}_m1_w1" member
+			set_opt "mwan3.${leg}_m1_w1.interface" "$leg"
+			set_opt "mwan3.${leg}_m1_w1.metric" 1
+			set_opt "mwan3.${leg}_m1_w1.weight" 1
+		done
+		ensure_section mwan3 balanced policy
+		set_opt mwan3.balanced.last_resort default
+		if [ "$(uci_ -q get mwan3.balanced.use_member 2>/dev/null)" != "wan_m1_w1 mv1_m1_w1" ]; then
+			uci_ -q delete mwan3.balanced.use_member 2>/dev/null || true
+			uci_ add_list mwan3.balanced.use_member=wan_m1_w1
+			uci_ add_list mwan3.balanced.use_member=mv1_m1_w1
+			mark mwan3
+		fi
+		ensure_section mwan3 default_rule rule
+		set_default mwan3.default_rule.proto all
+		set_default mwan3.default_rule.sticky 0
+		set_opt mwan3.default_rule.use_policy balanced
+	else
+		say "未找到 mwan3 配置（mwan3 未安装？），跳过 mwan3 配置。"
+	fi
+
+	# firewall wan zone: include wan + mv1, masq on
+	WANOK=0
+	WANZ=$(find_named firewall zone name wan || true)
+	if [ -n "$WANZ" ]; then
+		add_list_once firewall "$WANZ" network wan
+		add_list_once firewall "$WANZ" network mv1
+		set_opt "firewall.$WANZ.masq" 1
+		set_opt "firewall.$WANZ.mtu_fix" 1
+		WANOK=1
+	else
+		say "未找到防火墙 wan 区，请手动把 wan/mv1 加入 wan 区并开启 masq。"
+	fi
+fi
+
+# ---- wireguard ----
+WG_PUB=""
+WG_PORT=51820
+AUTH_LINE=""
+KNOWN_HOSTS_WRITTEN=0
+if [ "$WG_ENABLED" = 1 ]; then
+	PRIV=$(uci_ -q get network.wg0.private_key 2>/dev/null)
+	if [ -n "$PRIV" ]; then
+		say "已存在 network.wg0.private_key，沿用现有服务器密钥。"
+	else
+		PRIV=$(wg genkey) || die "wg genkey 失败"
+	fi
+	ensure_section network wg0 interface
+	set_opt network.wg0.proto wireguard
+	set_opt network.wg0.private_key "$PRIV"
+	set_default network.wg0.listen_port 51820
+	set_default network.wg0.addresses 10.66.0.1/24
+	set_default network.wg0.mtu 1420
+	set_opt network.wg0.auto 1
+	WG_PORT=$(uci_ -q get network.wg0.listen_port 2>/dev/null)
+	WG_PUB=$(printf '%s\n' "$PRIV" | wg pubkey 2>/dev/null) || die "wg pubkey 失败"
+
+	# firewall: vpn zone
+	VZ=$(find_named firewall zone name vpn || true)
+	if [ -z "$VZ" ]; then
+		ensure_section firewall wg_vpn zone
+		VZ=wg_vpn
+		set_opt "firewall.$VZ.name" vpn
+	fi
+	add_list_once firewall "$VZ" network wg0
+	set_opt "firewall.$VZ.device" wg0
+	set_opt "firewall.$VZ.input" ACCEPT
+	set_opt "firewall.$VZ.output" ACCEPT
+	set_opt "firewall.$VZ.forward" REJECT
+
+	# forwarding vpn -> wan
+	if [ -z "$(find_forwarding vpn wan || true)" ]; then
+		ensure_section firewall wg_fwd_vpn_wan forwarding
+		set_opt firewall.wg_fwd_vpn_wan.src vpn
+		set_opt firewall.wg_fwd_vpn_wan.dest wan
+	fi
+
+	# rule Allow-WireGuard
+	RULE=$(find_named firewall rule name Allow-WireGuard || true)
+	if [ -z "$RULE" ]; then
+		ensure_section firewall wg_allow rule
+		RULE=wg_allow
+		set_opt "firewall.$RULE.name" Allow-WireGuard
+	fi
+	set_opt "firewall.$RULE.src" wan
+	set_opt "firewall.$RULE.proto" udp
+	set_opt "firewall.$RULE.dest_port" "$WG_PORT"
+	set_opt "firewall.$RULE.target" ACCEPT
+	set_opt "firewall.$RULE.family" ipv4
+	set_opt "firewall.$RULE.enabled" 1
+	if [ -n "$SRC_CIDR" ]; then
+		set_opt "firewall.$RULE.src_ip" "$SRC_CIDR"
+	else
+		del_opt "firewall.$RULE.src_ip"
+	fi
+
+	# wg-agent host/user (only when the package or its config exists)
+	if [ -n "$AGENT_HOST" ]; then
+		if [ -f "$CFG_DIR/wg-agent" ] || (command -v opkg >/dev/null 2>&1 && opkg list-installed 2>/dev/null | grep -q '^wg-agent '); then
+			ensure_section wg-agent main wg-agent
+			set_opt wg-agent.main.host "$AGENT_HOST"
+			set_opt wg-agent.main.user "$AGENT_USER"
+		else
+			say "wg-agent 尚未安装：安装 wg-agent ipk 后再执行："
+			say "  uci set wg-agent.main.host='$AGENT_HOST'; uci set wg-agent.main.user='$AGENT_USER'; uci commit wg-agent"
+		fi
+	fi
+
+	# router SSH key + known_hosts
+	if [ "$GEN_KEY" = 1 ]; then
+		mkdir -p "$DIST_DIR/home/.ssh" 2>/dev/null
+		chmod 700 "$DIST_DIR" "$DIST_DIR/home" "$DIST_DIR/home/.ssh" 2>/dev/null
+		if command -v dropbearkey >/dev/null 2>&1; then
+			dropbearkey -t ed25519 -f "$DIST_DIR/id_dropbear" >/dev/null 2>&1 || say "dropbearkey 生成失败"
+			chmod 600 "$DIST_DIR/id_dropbear" 2>/dev/null
+			chmod 644 "$DIST_DIR/id_dropbear.pub" 2>/dev/null
+		elif command -v ssh-keygen >/dev/null 2>&1; then
+			rm -f "$DIST_DIR/id_dropbear" "$DIST_DIR/id_dropbear.pub"
+			ssh-keygen -q -t ed25519 -N '' -f "$DIST_DIR/id_dropbear" >/dev/null 2>&1 || say "ssh-keygen 生成失败"
+			chmod 600 "$DIST_DIR/id_dropbear" 2>/dev/null
+		fi
+	fi
+	if [ -s "$DIST_DIR/id_dropbear" ] && command -v dropbearkey >/dev/null 2>&1; then
+		PUB=$(dropbearkey -y -f "$DIST_DIR/id_dropbear" 2>/dev/null | sed -n 's/^\(ssh-ed25519 AAAA[^ ]*\).*/\1/p' | head -1)
+		if [ -z "$PUB" ]; then
+			PUB=$(sed -n 's/^\(ssh-ed25519 AAAA[^ ]*\).*/\1/p' "$DIST_DIR/id_dropbear.pub" 2>/dev/null | head -1)
+		fi
+		[ -n "$PUB" ] && AUTH_LINE="restrict,command=\"/usr/local/bin/wg-admin agent /var/lib/wg-dist/state/state.json\" $PUB"
+	elif [ -s "$DIST_DIR/id_dropbear.pub" ]; then
+		PUB=$(sed -n 's/^\(ssh-ed25519 AAAA[^ ]*\).*/\1/p' "$DIST_DIR/id_dropbear.pub" 2>/dev/null | head -1)
+		[ -n "$PUB" ] && AUTH_LINE="restrict,command=\"/usr/local/bin/wg-admin agent /var/lib/wg-dist/state/state.json\" $PUB"
+	fi
+
+	if [ -n "$HK_LINE" ] && [ -n "$AGENT_HOST" ]; then
+		KB=$(printf '%s\n' "$HK_LINE" | tr ' ' '\n' | grep -m1 '^AAAAC3NzaC1lZDI1NTE5')
+		case "$KB" in
+			AAAAC3NzaC1lZDI1NTE5*)
+				mkdir -p "$DIST_DIR/home/.ssh" && chmod 700 "$DIST_DIR/home/.ssh" 2>/dev/null
+				printf '%s ssh-ed25519 %s\n' "$AGENT_HOST" "$KB" > "$DIST_DIR/home/.ssh/known_hosts"
+				chmod 600 "$DIST_DIR/home/.ssh/known_hosts"
+				KNOWN_HOSTS_WRITTEN=1
+				;;
+			*)
+				say "输入的服务器公钥不是 ssh-ed25519 格式，已跳过 known_hosts 写入。"
+				;;
+		esac
+	fi
+fi
+
+# ---- commit ----
+for c in esurfing-dialer network firewall mwan3 wg-agent; do
+	uci_ commit "$c" >/dev/null 2>&1 || true
+done
+chmod 600 "$CFG_DIR/esurfing-dialer" 2>/dev/null || true
+chmod 600 "$CFG_DIR/mwan3" 2>/dev/null || true
+chmod 600 "$CFG_DIR/wg-agent" 2>/dev/null || true
+
+# ---- reload services (live mode only) ----
+if [ "$DRY_RUN" = 1 ]; then
+	chmod 600 "$PREVIEW/network" "$PREVIEW/firewall" 2>/dev/null || true
+	say ""
+	say "演练完成：预览配置在 $PREVIEW（未改系统配置、未重启服务）"
+else
+	say ""
+	if [ "$CFG_DIR" != "/etc/config" ]; then
+		say "（测试模式：配置目录为 $CFG_DIR，跳过服务重载）"
+	else
+		if touched network; then
+			say "重载网络（/etc/init.d/network reload）..."
+			[ -x /etc/init.d/network ] && /etc/init.d/network reload >/dev/null 2>&1 || say "  network reload 失败，请手动检查"
+		fi
+		if touched mwan3 && [ -x /etc/init.d/mwan3 ]; then
+			say "重启 mwan3..."
+			/etc/init.d/mwan3 restart >/dev/null 2>&1 || say "  mwan3 restart 失败"
+		fi
+		if touched firewall; then
+			say "重载防火墙..."
+			if command -v fw4 >/dev/null 2>&1 && ! fw4 check >/dev/null 2>&1; then
+				say "  fw4 check 未通过，已跳过 firewall reload（原规则保持）"
+			elif [ -x /etc/init.d/firewall ]; then
+				/etc/init.d/firewall reload >/dev/null 2>&1 || say "  firewall reload 失败"
+			fi
+		fi
+		if [ "$WG_ENABLED" = 1 ]; then
+			ifup wg0 >/dev/null 2>&1 || true
+		fi
+		if touched esurfing-dialer; then
+			if [ -x /etc/init.d/esurfing-dialer ] && [ -x /usr/bin/esurfing-dialer ]; then
+				say "启用并重启 esurfing-dialer..."
+				/etc/init.d/esurfing-dialer enable >/dev/null 2>&1 || true
+				/etc/init.d/esurfing-dialer restart >/dev/null 2>&1 || say "  esurfing-dialer restart 失败，请看 logread -e esurfing-dialer"
+			else
+				say "未找到 /usr/bin/esurfing-dialer 或 init 脚本，配置已写入但需安装拨号器 ipk 后："
+				say "  /etc/init.d/esurfing-dialer enable && /etc/init.d/esurfing-dialer restart"
+			fi
+		fi
+	fi
+fi
+
+# ---- summary ----
+say ""
+say "== 完成 =="
+if [ "$LEGS" = 2 ]; then
+	say "拨号腿：wan + mv1（物理口 $PHYS，fwmark 0x100/0x200；账号已写入 /etc/config/esurfing-dialer，权限 600）"
+else
+	say "拨号腿：wan（物理口 $PHYS；账号已写入 /etc/config/esurfing-dialer，权限 600）"
+fi
+if [ "$LEGS" = 2 ]; then
+	say "已写入：macvlan mv1_dev + mv1 接口、mwan3 balanced 策略"
+	[ "${WANOK:-0}" = 1 ] && say "防火墙 wan 区已包含 wan/mv1（masq 开启）"
+fi
+if [ "$WG_ENABLED" = 1 ]; then
+	say "WireGuard：network.wg0（UDP $WG_PORT，10.66.0.1/24，MTU 1420），防火墙 vpn 区 + Allow-WireGuard 已写入"
+	say "服务器公钥（用于 wg-admin init --server-public-key）:"
+	printf '  %s\n' "$WG_PUB"
+	if [ -n "$AGENT_HOST" ]; then
+		say "wg-agent 控制面: $AGENT_HOST（账号 ${AGENT_USER:-wgsync}）"
+	fi
+	if [ -n "$AUTH_LINE" ]; then
+		say "请把下面一行加入服务器 /var/lib/wg-dist/.ssh/authorized_keys（600 wgsync:wgsync）："
+		printf '  %s\n' "$AUTH_LINE"
+	fi
+	if [ -n "$AGENT_HOST" ] && [ "$KNOWN_HOSTS_WRITTEN" = 0 ]; then
+		say "known_hosts 未写入：请把服务器 ssh_host_ed25519_key.pub 转成 '<host> ssh-ed25519 <key>' 写入 $DIST_DIR/home/.ssh/known_hosts（600）"
+	fi
+	say "服务器端初始化示例（在 wg-admin 所在主机）："
+	say "  wg-admin init /var/lib/wg-dist/state/state.json --password-file /root/.pw.tmp --server-public-key '$WG_PUB'"
+	say "  （密码文件 600，用完删除；state.json 设 660 wgsync:wgstate）"
+	say "路由器装好 wg-agent ipk 后验证：logread -e wg-agent && wg show wg0"
+fi
+say "验证：esurfing-dialer status --leg wan ；logread -e esurfing-dialer"
+[ -n "${BACKUP_DIR:-}" ] && say "原配置备份：$BACKUP_DIR（700，含明文凭据，勿外传）"
+exit 0

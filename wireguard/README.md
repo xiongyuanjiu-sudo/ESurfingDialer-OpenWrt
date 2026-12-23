@@ -11,6 +11,7 @@
 | `router/ipk/` | 路由器侧 `wg-agent` 的 ipk 源码树（`build_ipk.sh` 打包）：cron 每分钟 + wan/mv1 热插拔同步 `wg0` peer，附带 fw4 TCP MSS 钳制规则 |
 | `systemd/wg-admin.service` | systemd unit 模板 |
 | `nginx/wg-dist.conf` | nginx 反代片段模板（`/download/wg/` → `127.0.0.1:49801`） |
+| `../setup/` | 首启配置向导 `esurfing-setup`（路由器 SSH 交互式生成拨号腿 / 双腿 mwan3 / WireGuard UCI，可选装 ipk） |
 
 ## 架构
 
@@ -28,6 +29,10 @@
   向服务器上报当前端点、握手统计，拿回「期望 peer 列表」，diff 后 `wg set wg0` + `uci set/commit network`
   （写入 `config wireguard_wg0 '<name>'`，重启持久），并记录已应用的 synth。
   写 UCI 前先快照 section 类型，若 peer 名撞上已有非 `wireguard_wg0` 段（如 `wan`/`lan`/`mv1`）则跳过不改，防误覆盖。
+
+> **最省事：用首启向导**——安装 `esurfing-setup` ipk（见 [`../setup/README.md`](../setup/README.md)）后在路由器 SSH 里运行 `esurfing-setup`，
+> 一次生成拨号腿 / 双腿 mwan3 / `wg0` + 防火墙 `vpn` 区 / `wg-agent` host / 路由器 SSH 密钥，并打印服务器端 `authorized_keys` 与 `wg-admin init` 命令。
+> 下面的服务器端步骤仍然需要手动执行。
 
 ## 快速开始（服务器，Debian/Ubuntu 示例）
 

@@ -14,6 +14,7 @@
 
 - [多拨多腿路由环境配置指南](docs/MULTI_LEG_SETUP_ZH.md)：macvlan + mwan3 + 防火墙 NAT + 拨号器双腿 UCI 的完整前置配置、验证步骤与注意事项
 - 示例配置（全部为占位符）：[`docs/examples/`](docs/examples/)（`network.multi-leg.uci`、`mwan3.dual-leg.uci`、`firewall.wan-zone.uci`、`esurfing-dialer.dual-leg.uci`）
+- [首启配置向导 esurfing-setup](setup/README.md)：刷好系统后 SSH 里跑一条命令，交互式生成拨号腿、双腿 mwan3 / 防火墙与（可选）WireGuard 借网的 UCI（`setup/files/usr/sbin/esurfing-setup`，可打包为 `esurfing-setup_1.0.0-1_all.ipk`）
 
 ## 上游核心依赖
 

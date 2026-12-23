@@ -8,3 +8,4 @@ wireguard/router/ipk/wg-agent/** text eol=lf
 wireguard/server/src/** text eol=lf
 wireguard/nginx/** text eol=lf
 wireguard/systemd/** text eol=lf
+setup/files/** text eol=lf
